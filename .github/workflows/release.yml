@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    name: Verify, Pack & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck & Test
+        run: |
+          bun run typecheck
+          bun test
+
+      - name: Build distribution
+        run: npm run build
+
+      - name: Verify Node 22 CLI
+        run: |
+          node dist/cli/index.js --version
+          node dist/cli/index.js doctor
+          node dist/cli/index.js eval examples/eval-suite.json --format markdown
+
+      - name: Pack npm tarball
+        id: pack
+        run: |
+          TARBALL=$(npm pack | tail -n 1)
+          echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${{ steps.pack.outputs.tarball }}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${{ steps.pack.outputs.tarball }}" \
+              --title "Glassbox ${RELEASE_TAG}" \
+              --generate-notes
+          fi
+
+      - name: Publish to npm (when NPM_TOKEN secret is configured)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            npm publish --access public --provenance
+          else
+            echo "NPM_TOKEN not configured; skipping npm publish."
+          fi
