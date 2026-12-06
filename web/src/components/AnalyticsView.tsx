@@ -1,0 +1,419 @@
+import React from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  Clock,
+  Coins,
+  Cpu,
+  GitBranch,
+  ShieldCheck,
+} from 'lucide-react';
+import { formatDuration, formatTokens, formatUsd } from '../lib/api';
+import type { AnalyticsSummary, Provider } from '../lib/types';
+import { ProviderBadge } from './Badges';
+
+const PROVIDER_COLORS: Record<Provider, string> = {
+  openai: '#10b981',
+  anthropic: '#f59e0b',
+  gemini: '#38bdf8',
+  ollama: '#8b5cf6',
+  mcp: '#e879f9',
+  custom: '#94a3b8',
+};
+
+export function AnalyticsView({
+  analytics,
+  onSelectSession,
+}: {
+  analytics: AnalyticsSummary | null;
+  onSelectSession?: (sessionId: string) => void;
+}) {
+  if (!analytics) {
+    return <div className="text-sm text-slate-400">Loading telemetry analytics...</div>;
+  }
+
+  const t = analytics.totals;
+  const maxModelCost = Math.max(0.00001, ...analytics.byModel.map((m) => m.costUsd));
+  const maxHourTraces = Math.max(1, ...analytics.byHour.map((h) => h.traces));
+
+  // Aggregate provider distribution
+  const providerCounts = new Map<Provider, number>();
+  for (const m of analytics.byModel) {
+    providerCounts.set(m.provider, (providerCounts.get(m.provider) ?? 0) + m.traces);
+  }
+  const totalProviderCalls = Math.max(1, Array.from(providerCounts.values()).reduce((a, b) => a + b, 0));
+
+  const radius = 44;
+  const circumference = 2 * Math.PI * radius;
+  let offsetAccum = 0;
+  const donutSegments = Array.from(providerCounts.entries()).map(([provider, count]) => {
+    const frac = count / totalProviderCalls;
+    const len = frac * circumference;
+    const seg = {
+      provider,
+      count,
+      pct: Math.round(frac * 100),
+      dashArray: `${len} ${circumference - len}`,
+      dashOffset: -offsetAccum,
+      color: PROVIDER_COLORS[provider] ?? '#94a3b8',
+    };
+    offsetAccum += len;
+    return seg;
+  });
+
+  const totalTokenSum = Math.max(1, t.totalInputTokens + t.totalOutputTokens);
+  const uncachedIn = Math.max(0, t.totalInputTokens - t.totalCachedTokens);
+  const cachedPct = (t.totalCachedTokens / totalTokenSum) * 100;
+  const uncachedInPct = (uncachedIn / totalTokenSum) * 100;
+  const outputPct = (t.totalOutputTokens / totalTokenSum) * 100;
+
+  return (
+    <div className="space-y-5">
+      {/* KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+        <KpiCard
+          label="Total Spend"
+          value={formatUsd(t.totalCostUsd)}
+          sub={`Saved ${formatUsd(t.savedCostUsd)} via replay cache`}
+          icon={Coins}
+          tone="text-emerald-300"
+        />
+        <KpiCard
+          label="Captured Traces"
+          value={String(t.totalTraces)}
+          sub={`${t.totalSessions} multi-turn sessions`}
+          icon={Activity}
+          tone="text-cyan-300"
+        />
+        <KpiCard
+          label="Total Tokens"
+          value={formatTokens(t.totalInputTokens + t.totalOutputTokens)}
+          sub={`${formatTokens(t.totalInputTokens)} in / ${formatTokens(t.totalOutputTokens)} out`}
+          icon={Cpu}
+          tone="text-indigo-300"
+        />
+        <KpiCard
+          label="P95 Latency"
+          value={formatDuration(t.p95DurationMs)}
+          sub={`p50 ${formatDuration(t.p50DurationMs)} · TTFT ${t.avgTtftMs}ms`}
+          icon={Clock}
+          tone="text-amber-300"
+        />
+        <KpiCard
+          label="PII Redactions"
+          value={String(t.totalRedactions)}
+          sub={`Error rate ${t.errorRatePct}% · Cache ${t.cacheHitRatePct}%`}
+          icon={ShieldCheck}
+          tone="text-sky-300"
+        />
+      </div>
+
+      {/* Middle Row: Donut + Latency Percentiles + Token Ratios */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="lg:col-span-4 rounded-xl border border-slate-800 bg-[#0c1018] p-4 flex items-center gap-5">
+          <svg viewBox="0 0 120 120" className="w-28 h-28 shrink-0 -rotate-90">
+            <circle cx="60" cy="60" r={radius} fill="none" stroke="#1e293b" strokeWidth="16" />
+            {donutSegments.map((seg) => (
+              <circle
+                key={seg.provider}
+                cx="60"
+                cy="60"
+                r={radius}
+                fill="none"
+                stroke={seg.color}
+                strokeWidth="16"
+                strokeDasharray={seg.dashArray}
+                strokeDashoffset={seg.dashOffset}
+              />
+            ))}
+          </svg>
+          <div className="space-y-1.5 flex-1 min-w-0">
+            <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Provider Mix
+            </div>
+            {donutSegments.map((s) => {
+              const displayProvider: Record<string, string> = {
+                openai: 'OpenAI',
+                anthropic: 'Anthropic',
+                gemini: 'Gemini',
+                ollama: 'Ollama',
+                mcp: 'MCP',
+                custom: 'Custom',
+              };
+              return (
+                <div key={s.provider} className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-1.5 text-slate-300">
+                    <span
+                      className="w-2 h-2 rounded-full"
+                      style={{ backgroundColor: s.color }}
+                    />
+                    {displayProvider[s.provider] ?? s.provider}
+                  </span>
+                  <span className="font-mono text-slate-400">
+                    {s.count} ({s.pct}%)
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="lg:col-span-4 rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-3">
+          <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Latency Percentile Spectrum
+          </div>
+          <div className="grid grid-cols-4 gap-2 text-center font-mono">
+            {[
+              ['TTFT', t.avgTtftMs, 'text-cyan-300'],
+              ['P50', t.p50DurationMs, 'text-emerald-300'],
+              ['P95', t.p95DurationMs, 'text-amber-300'],
+              ['P99', t.p99DurationMs, 'text-rose-300'],
+            ].map(([label, val, tone]) => (
+              <div key={String(label)} className="rounded-lg bg-slate-950 border border-slate-800 p-2">
+                <div className="text-[10px] text-slate-500">{label}</div>
+                <div className={`text-xs font-bold mt-1 ${tone}`}>
+                  {formatDuration(Number(val))}
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            Average end-to-end duration: <span className="font-mono text-slate-300">{formatDuration(t.avgDurationMs)}</span>
+          </div>
+        </div>
+
+        <div className="lg:col-span-4 rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-3">
+          <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Token Efficiency Ratio
+          </div>
+          <div className="h-4 rounded-full bg-slate-950 border border-slate-800 overflow-hidden flex">
+            <div style={{ width: `${uncachedInPct}%` }} className="bg-indigo-500" title="Uncached Input" />
+            <div style={{ width: `${cachedPct}%` }} className="bg-cyan-400" title="Cached Prompt Input" />
+            <div style={{ width: `${outputPct}%` }} className="bg-emerald-400" title="Generated Output" />
+          </div>
+          <div className="grid grid-cols-3 gap-2 text-[11px] font-mono">
+            <div>
+              <span className="text-indigo-300">Input:</span> {formatTokens(uncachedIn)}
+            </div>
+            <div>
+              <span className="text-cyan-300">Cached:</span> {formatTokens(t.totalCachedTokens)}
+            </div>
+            <div className="text-right">
+              <span className="text-emerald-300">Out:</span> {formatTokens(t.totalOutputTokens)}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Charts Row */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="lg:col-span-6 rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-3">
+          <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Cost & Usage by Model
+          </div>
+          {analytics.byModel.length === 0 ? (
+            <div className="text-xs text-slate-500 py-8 text-center">No model telemetry yet.</div>
+          ) : (
+            <div className="space-y-3">
+              {analytics.byModel.map((m) => {
+                const widthPct = Math.max(4, (m.costUsd / maxModelCost) * 100);
+                return (
+                  <div key={`${m.provider}-${m.model}`} className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <div className="flex items-center gap-2">
+                        <ProviderBadge provider={m.provider} />
+                        <span className="font-mono text-slate-200">{m.model}</span>
+                      </div>
+                      <div className="font-mono text-slate-300 flex items-center gap-3">
+                        <span className="text-slate-500">{m.traces} calls</span>
+                        <span className="text-slate-400">{m.avgDurationMs}ms</span>
+                        <span className="text-emerald-300">{formatUsd(m.costUsd)}</span>
+                      </div>
+                    </div>
+                    <div className="h-2 rounded-full bg-slate-900 overflow-hidden">
+                      <div
+                        style={{ width: `${m.costUsd === 0 ? 4 : widthPct}%` }}
+                        className={`h-full rounded-full ${
+                          m.costUsd === 0 ? 'bg-violet-500/70' : 'bg-cyan-400/80'
+                        }`}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="lg:col-span-6 rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-3">
+          <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Traffic & Error Volume by Hour
+          </div>
+          {analytics.byHour.length === 0 ? (
+            <div className="text-xs text-slate-500 py-8 text-center">No hourly buckets yet.</div>
+          ) : (
+            <div className="space-y-2">
+              <svg viewBox="0 0 420 156" className="w-full h-40">
+                {[0.25, 0.5, 0.75, 1].map((frac) => {
+                  const y = 126 - frac * 98;
+                  return (
+                    <line
+                      key={frac}
+                      x1={16}
+                      x2={404}
+                      y1={y}
+                      y2={y}
+                      stroke="#1e293b"
+                      strokeWidth="1"
+                      strokeDasharray="3 4"
+                    />
+                  );
+                })}
+                <line x1={16} x2={404} y1={126} y2={126} stroke="#334155" strokeWidth="1" />
+                {analytics.byHour.map((h, i) => {
+                  const count = Math.max(1, analytics.byHour.length);
+                  const slotW = Math.min(76, Math.floor(380 / count));
+                  const totalW = slotW * count;
+                  const startX = Math.max(20, Math.floor((420 - totalW) / 2));
+                  const barW = Math.min(44, Math.max(10, slotW - 16));
+                  const x = startX + i * slotW + Math.floor((slotW - barW) / 2);
+                  const barH = Math.max(8, (h.traces / maxHourTraces) * 96);
+                  const errH = h.errors > 0 ? Math.max(4, (h.errors / maxHourTraces) * 96) : 0;
+                  return (
+                    <g key={h.bucket}>
+                      <text
+                        x={x + barW / 2}
+                        y={120 - barH}
+                        textAnchor="middle"
+                        fill="#94a3b8"
+                        fontSize="9.5"
+                        fontFamily="monospace"
+                      >
+                        {h.traces}
+                      </text>
+                      <rect
+                        x={x}
+                        y={126 - barH}
+                        width={barW}
+                        height={barH}
+                        rx={4}
+                        fill="#22d3ee"
+                        fillOpacity={0.78}
+                      />
+                      {errH > 0 && (
+                        <rect
+                          x={x}
+                          y={126 - errH}
+                          width={barW}
+                          height={errH}
+                          rx={3}
+                          fill="#f43f5e"
+                          fillOpacity={0.92}
+                        />
+                      )}
+                      <text
+                        x={x + barW / 2}
+                        y={144}
+                        textAnchor="middle"
+                        fill="#64748b"
+                        fontSize="9.5"
+                        fontFamily="monospace"
+                      >
+                        {h.bucket.slice(11, 16)}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
+              <div className="flex items-center gap-4 text-[11px] text-slate-400">
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-sm bg-cyan-400/80" /> Requests
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-sm bg-rose-500/90" /> Errors / Chaos
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Top Sessions Leaderboard + Diagnostics */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="lg:col-span-6 rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-3">
+          <div className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+            <GitBranch className="w-3.5 h-3.5 text-cyan-400" />
+            Top Agent Sessions
+          </div>
+          <div className="divide-y divide-slate-800/70 text-xs">
+            {analytics.topSessions.map((s) => (
+              <button
+                key={s.sessionId}
+                onClick={() => onSelectSession?.(s.sessionId)}
+                className="w-full py-2 px-2 rounded flex items-center justify-between hover:bg-slate-900/60 text-left cursor-pointer"
+              >
+                <div>
+                  <div className="font-mono text-cyan-300">{s.sessionId}</div>
+                  <div className="text-[11px] text-slate-500">
+                    {s.agentNames.join(', ')} · {s.traceCount} spans · peak {s.peakContextPct}% ctx
+                  </div>
+                </div>
+                <div className="text-right font-mono">
+                  <div className="text-emerald-300">{formatUsd(s.totalCostUsd)}</div>
+                  <div className="text-[11px] text-slate-500">{formatTokens(s.totalTokens)} tok</div>
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="lg:col-span-6 rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-3">
+          <div className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+            Automated Diagnostic Findings
+          </div>
+          {analytics.warningsByCode.length === 0 ? (
+            <div className="text-xs text-slate-400">No diagnostic warnings triggered yet.</div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {analytics.warningsByCode.map((w) => (
+                <div
+                  key={w.code}
+                  className="rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 flex items-center justify-between"
+                >
+                  <span className="font-mono text-xs text-amber-200">{w.code}</span>
+                  <span className="font-mono text-sm font-bold text-amber-300">{w.count}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function KpiCard({
+  label,
+  value,
+  sub,
+  icon: Icon,
+  tone,
+}: {
+  label: string;
+  value: string;
+  sub: string;
+  icon: React.ComponentType<{ className?: string }>;
+  tone: string;
+}) {
+  return (
+    <div className="rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-1.5">
+      <div className="flex items-center justify-between text-xs text-slate-400">
+        <span>{label}</span>
+        <Icon className={`w-4 h-4 ${tone}`} />
+      </div>
+      <div className={`text-2xl font-bold tracking-tight font-mono ${tone}`}>{value}</div>
+      <div className="text-[11px] text-slate-500 truncate">{sub}</div>
+    </div>
+  );
+}

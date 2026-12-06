@@ -1,0 +1,78 @@
+import React from 'react';
+import { Bug, ExternalLink, Play, Ban } from 'lucide-react';
+import { api } from '../lib/api';
+import type { PendingBreakpoint } from '../lib/types';
+
+interface BreakpointInterceptModalProps {
+  pending: PendingBreakpoint[];
+  onOpenBreakpointsTab: () => void;
+  onResolved: () => void;
+}
+
+export function BreakpointInterceptModal({
+  pending,
+  onOpenBreakpointsTab,
+  onResolved,
+}: BreakpointInterceptModalProps) {
+  if (pending.length === 0) return null;
+  const first = pending[0]!;
+
+  const quickResume = async () => {
+    await api.resolveBreakpoint(first.id, { action: 'resume' });
+    onResolved();
+  };
+
+  const quickAbort = async () => {
+    await api.resolveBreakpoint(first.id, {
+      action: 'abort',
+      abortStatusCode: 499,
+      abortMessage: 'Quick-aborted from Breakpoint Banner',
+    });
+    onResolved();
+  };
+
+  return (
+    <div className="fixed bottom-4 left-64 right-6 z-40 max-w-2xl mx-auto">
+      <div className="rounded-2xl border border-rose-500/45 bg-[#120911]/95 backdrop-blur shadow-[0_0_32px_rgba(244,63,94,0.22)] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-rose-500/20 border border-rose-500/40 flex items-center justify-center shrink-0">
+            <Bug className="w-4 h-4 text-rose-300 animate-pulse" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-white flex items-center gap-2">
+              Breakpoint Hit ({pending.length} paused)
+              <span className="font-mono text-[11px] text-rose-300">{first.model}</span>
+            </div>
+            <div className="text-[11px] text-slate-300 truncate">
+              Rule "{first.ruleName}" paused {first.agentName} ({first.endpoint})
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            onClick={quickAbort}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/35 cursor-pointer"
+          >
+            <Ban className="w-3 h-3" />
+            Abort
+          </button>
+          <button
+            onClick={quickResume}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/35 cursor-pointer"
+          >
+            <Play className="w-3 h-3 fill-current" />
+            Resume
+          </button>
+          <button
+            onClick={onOpenBreakpointsTab}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-500 hover:bg-rose-400 text-slate-950 cursor-pointer"
+          >
+            <ExternalLink className="w-3 h-3" />
+            Inspect & Edit
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
