@@ -1,0 +1,157 @@
+import { randomUUID } from 'node:crypto';
+import type { GuardrailAlert, GuardrailConfig, TraceRecord } from './types.js';
+
+export const DEFAULT_GUARDRAIL_CONFIG: GuardrailConfig = {
+  enabled: true,
+  maxSessionCostUsd: 1.0,
+  maxDailyCostUsd: 10.0,
+  maxRepeatedToolCalls: 2,
+  alertOnPiiLeak: true,
+  blockOnBudgetExceeded: false,
+  webhookUrl: '',
+};
+
+export interface PreRequestGuardrailDecision {
+  blocked: boolean;
+  rule?: 'SESSION_BUDGET' | 'DAILY_BUDGET';
+  reason?: string;
+  metricValue?: number;
+  threshold?: number;
+}
+
+export function evaluatePreRequestGuardrail(
+  config: GuardrailConfig,
+  sessionCostUsd: number,
+  dailyCostUsd: number,
+): PreRequestGuardrailDecision {
+  if (!config.enabled || !config.blockOnBudgetExceeded) {
+    return { blocked: false };
+  }
+
+  if (config.maxSessionCostUsd > 0 && sessionCostUsd >= config.maxSessionCostUsd) {
+    return {
+      blocked: true,
+      rule: 'SESSION_BUDGET',
+      metricValue: sessionCostUsd,
+      threshold: config.maxSessionCostUsd,
+      reason: `Glassbox Circuit Breaker: Session spend ($${sessionCostUsd.toFixed(4)}) reached budget cap ($${config.maxSessionCostUsd.toFixed(2)}).`,
+    };
+  }
+
+  if (config.maxDailyCostUsd > 0 && dailyCostUsd >= config.maxDailyCostUsd) {
+    return {
+      blocked: true,
+      rule: 'DAILY_BUDGET',
+      metricValue: dailyCostUsd,
+      threshold: config.maxDailyCostUsd,
+      reason: `Glassbox Circuit Breaker: Daily spend ($${dailyCostUsd.toFixed(4)}) reached budget cap ($${config.maxDailyCostUsd.toFixed(2)}).`,
+    };
+  }
+
+  return { blocked: false };
+}
+
+export function evaluatePostTraceGuardrails(
+  config: GuardrailConfig,
+  trace: TraceRecord,
+  sessionCostUsd: number,
+  dailyCostUsd: number,
+): GuardrailAlert[] {
+  if (!config.enabled) return [];
+
+  const alerts: GuardrailAlert[] = [];
+  const now = new Date().toISOString();
+
+  if (config.maxSessionCostUsd > 0 && sessionCostUsd >= config.maxSessionCostUsd) {
+    alerts.push({
+      id: `alt_${randomUUID().slice(0, 12)}`,
+      severity: 'critical',
+      rule: 'SESSION_BUDGET',
+      title: `Session budget exceeded ($${sessionCostUsd.toFixed(4)})`,
+      message: `Session "${trace.sessionId}" reached $${sessionCostUsd.toFixed(4)} against cap $${config.maxSessionCostUsd.toFixed(2)}.`,
+      sessionId: trace.sessionId,
+      traceId: trace.id,
+      metricValue: sessionCostUsd,
+      threshold: config.maxSessionCostUsd,
+      acknowledged: false,
+      createdAt: now,
+    });
+  }
+
+  if (config.maxDailyCostUsd > 0 && dailyCostUsd >= config.maxDailyCostUsd) {
+    alerts.push({
+      id: `alt_${randomUUID().slice(0, 12)}`,
+      severity: 'critical',
+      rule: 'DAILY_BUDGET',
+      title: `Daily budget exceeded ($${dailyCostUsd.toFixed(4)})`,
+      message: `Total daily spend hit $${dailyCostUsd.toFixed(4)} (cap $${config.maxDailyCostUsd.toFixed(2)}).`,
+      sessionId: trace.sessionId,
+      traceId: trace.id,
+      metricValue: dailyCostUsd,
+      threshold: config.maxDailyCostUsd,
+      acknowledged: false,
+      createdAt: now,
+    });
+  }
+
+  const loopWarn = trace.warnings.find((w) => w.code === 'REPEATED_TOOL_LOOP');
+  if (
+    loopWarn &&
+    config.maxRepeatedToolCalls > 0 &&
+    (loopWarn.metricValue ?? 2) >= config.maxRepeatedToolCalls
+  ) {
+    alerts.push({
+      id: `alt_${randomUUID().slice(0, 12)}`,
+      severity: 'warn',
+      rule: 'TOOL_LOOP',
+      title: loopWarn.title,
+      message: `${trace.agentName} triggered ${loopWarn.title} in ${trace.sessionId}.`,
+      sessionId: trace.sessionId,
+      traceId: trace.id,
+      metricValue: loopWarn.metricValue ?? 2,
+      threshold: config.maxRepeatedToolCalls,
+      acknowledged: false,
+      createdAt: now,
+    });
+  }
+
+  if (config.alertOnPiiLeak && trace.redactionCount > 0) {
+    alerts.push({
+      id: `alt_${randomUUID().slice(0, 12)}`,
+      severity: 'warn',
+      rule: 'PII_LEAK',
+      title: `Sensitive credentials/PII detected (${trace.redactionCount})`,
+      message: `Redacted ${trace.redactedCategories.join(', ')} in ${trace.agentName} (${trace.id}).`,
+      sessionId: trace.sessionId,
+      traceId: trace.id,
+      metricValue: trace.redactionCount,
+      threshold: 0,
+      acknowledged: false,
+      createdAt: now,
+    });
+  }
+
+  return alerts;
+}
+
+export async function dispatchAlertWebhook(
+  webhookUrl: string,
+  alert: GuardrailAlert,
+): Promise<{ ok: boolean; status?: number; error?: string }> {
+  const trimmed = (webhookUrl || '').trim();
+  if (!trimmed) return { ok: false, error: 'Webhook URL is empty' };
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const res = await fetch(trimmed, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'user-agent': 'glassbox-guardrails/2.0' },
+      body: JSON.stringify({ event: 'glassbox.guardrail.alert', alert }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    return { ok: res.ok, status: res.status };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
