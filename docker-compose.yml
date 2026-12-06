@@ -1,0 +1,13 @@
+services:
+  glassbox:
+    build: .
+    ports:
+      - "4318:4318"
+    volumes:
+      - ./data:/data
+    environment:
+      - PORT=4318
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    restart: unless-stopped

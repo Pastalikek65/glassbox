@@ -1,0 +1,82 @@
+{
+  "name": "glassbox-dev",
+  "version": "1.0.0",
+  "description": "Local-first AI Agent & LLM Reverse Proxy, Interactive In-Flight Breakpoint Debugger, Prompt Cache-Busting X-Ray, Stdio MCP Interceptor, Smart Model Gateway, OTLP Collector & CI Eval Studio.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Pastalikek65",
+  "homepage": "https://github.com/Pastalikek65/glassbox#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Pastalikek65/glassbox.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Pastalikek65/glassbox/issues"
+  },
+  "keywords": [
+    "llm",
+    "ai-agents",
+    "observability",
+    "reverse-proxy",
+    "debugger",
+    "breakpoints",
+    "prompt-caching",
+    "mcp",
+    "opentelemetry",
+    "evals",
+    "openai",
+    "anthropic",
+    "gemini",
+    "ollama",
+    "sqlite",
+    "devtools"
+  ],
+  "bin": {
+    "glassbox": "./dist/cli/index.js",
+    "glassbox-dev": "./dist/cli/index.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "dev:server": "bun --watch src/cli/index.ts start",
+    "dev:web": "vite --config web/vite.config.ts",
+    "build:server": "tsc -p tsconfig.json",
+    "build:web": "vite build --config web/vite.config.ts",
+    "build": "tsc -p tsconfig.json && vite build --config web/vite.config.ts",
+    "prepublishOnly": "npm run typecheck && npm run build",
+    "start": "node dist/cli/index.js start",
+    "demo": "node dist/cli/index.js demo",
+    "test": "bun test tests",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit"
+  },
+  "engines": {
+    "node": ">=22.5.0",
+    "bun": ">=1.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/bun": "^1.2.4",
+    "@types/node": "^22.13.10",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}
