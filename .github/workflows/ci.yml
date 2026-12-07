@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -21,7 +24,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -29,7 +32,7 @@ jobs:
           bun-version: latest
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "22"
 
@@ -37,17 +40,21 @@ jobs:
         shell: bash
         run: bun install --frozen-lockfile
 
-      - name: Typecheck server & Web Studio
+      - name: Typecheck server, Web Studio & tests
         shell: bash
-        run: bun run typecheck
+        run: |
+          bun run typecheck
+          bun run typecheck:tests
 
       - name: Run unit & E2E test suite (Bun)
         shell: bash
         run: bun test
 
-      - name: Build server & Web Studio (pure Node / npm)
+      - name: Clean & build server + Web Studio (pure Node / npm)
         shell: bash
-        run: npm run build
+        run: |
+          npm run clean
+          npm run build
 
       - name: Verify Node.js 22 CLI runtime (doctor, version & eval gate)
         shell: bash
@@ -55,6 +62,17 @@ jobs:
           node dist/cli/index.js --version
           node dist/cli/index.js doctor
           node dist/cli/index.js eval examples/eval-suite.json --format markdown
+
+      - name: Run Node.js 22 dual-runtime tests (if present)
+        shell: bash
+        run: |
+          shopt -s nullglob
+          node_tests=(tests/node*.test.mjs tests/node*.test.js)
+          if [ ${#node_tests[@]} -gt 0 ]; then
+            node --test "${node_tests[@]}"
+          else
+            echo "No standalone Node test files yet; skipping node --test."
+          fi
 
       - name: Verify Node.js 22 demo & stats end-to-end
         shell: bash
@@ -93,6 +111,85 @@ jobs:
           '
           node dist/cli/index.js stats --db .glassbox/ci-node-smoke.db
 
-      - name: Verify npm package tarball contents
+      - name: Verify packed npm tarball install & CLI execution
         shell: bash
-        run: npm pack --dry-run
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const fs = require("node:fs");
+            const os = require("node:os");
+            const path = require("node:path");
+
+            const isWin = process.platform === "win32";
+            const runNpm = (args, cwd) =>
+              execFileSync(
+                isWin ? "cmd.exe" : "npm",
+                isWin ? ["/d", "/s", "/c", "npm.cmd", ...args] : args,
+                {
+                  cwd,
+                  encoding: "utf8",
+                  stdio: ["ignore", "pipe", "inherit"],
+                },
+              );
+
+            const packRaw = runNpm(["pack", "--json"], process.cwd());
+            const packInfo = JSON.parse(packRaw)[0];
+            if (!packInfo || !packInfo.filename) {
+              throw new Error("npm pack --json returned no package info");
+            }
+            const mapFiles = (packInfo.files || []).filter((f) => f.path.endsWith(".map"));
+            if (mapFiles.length > 0) {
+              throw new Error(`Unexpected .map files in tarball: ${mapFiles.map((f) => f.path).join(", ")}`);
+            }
+            console.log(`Packed ${packInfo.filename}: ${(packInfo.size / 1024).toFixed(1)} kB (${packInfo.entryCount} files, 0 source maps)`);
+
+            const tarballPath = path.resolve(process.cwd(), packInfo.filename);
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "glassbox-pack-smoke-"));
+            try {
+              fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify({ name: "smoke", private: true }));
+              fs.copyFileSync(tarballPath, path.join(tmpDir, packInfo.filename));
+              runNpm(["install", "--no-audit", "--no-fund", `./${packInfo.filename}`], tmpDir);
+              const binEntry = path.join(tmpDir, "node_modules", "glassbox-dev", "dist", "cli", "index.js");
+              const versionOut = execFileSync(process.execPath, [binEntry, "--version"], { encoding: "utf8" }).trim();
+              const doctorOut = execFileSync(process.execPath, [binEntry, "doctor"], { encoding: "utf8" });
+              if (!versionOut.includes("glassbox-dev") || !doctorOut.includes("SQLite Engine")) {
+                throw new Error(`Unexpected CLI output from packed tarball: ${versionOut}`);
+              }
+              console.log(`Tarball install & CLI smoke verified: ${versionOut}`);
+            } finally {
+              fs.rmSync(tmpDir, { recursive: true, force: true });
+              fs.rmSync(tarballPath, { force: true });
+            }
+          '
+
+  docker-build:
+    name: Docker build & health smoke (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Build production Docker image
+        run: docker build -t glassbox:ci .
+
+      - name: Verify container health & non-root runtime
+        run: |
+          docker run -d --name glassbox-ci -p 127.0.0.1:4318:4318 glassbox:ci
+          UID_OUT=$(docker exec glassbox-ci id -u)
+          if [ "$UID_OUT" = "0" ]; then
+            echo "Container unexpectedly running as root (uid=0)"
+            exit 1
+          fi
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4318/api/health | grep -q '"ok":true'; then
+              echo "Docker container healthy as non-root uid=${UID_OUT}"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          docker logs glassbox-ci
+          exit 1
+
+      - name: Cleanup Docker container
+        if: always()
+        run: docker rm -f glassbox-ci || true

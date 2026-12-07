@@ -2,11 +2,12 @@ services:
   glassbox:
     build: .
     ports:
-      - "4318:4318"
+      - "127.0.0.1:4318:4318"
     volumes:
       - ./data:/data
     environment:
       - PORT=4318
+      - GLASSBOX_AUTH_TOKEN=${GLASSBOX_AUTH_TOKEN:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}

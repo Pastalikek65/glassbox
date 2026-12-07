@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -29,7 +29,7 @@ jobs:
           bun-version: latest
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
@@ -40,10 +40,13 @@ jobs:
       - name: Typecheck & Test
         run: |
           bun run typecheck
+          bun run typecheck:tests
           bun test
 
-      - name: Build distribution
-        run: npm run build
+      - name: Clean & build distribution
+        run: |
+          npm run clean
+          npm run build
 
       - name: Verify Node 22 CLI
         run: |
@@ -51,10 +54,14 @@ jobs:
           node dist/cli/index.js doctor
           node dist/cli/index.js eval examples/eval-suite.json --format markdown
 
-      - name: Pack npm tarball
+      - name: Pack & verify npm tarball
         id: pack
         run: |
           TARBALL=$(npm pack | tail -n 1)
+          if tar -tzf "$TARBALL" | grep -q '\.map$'; then
+            echo "Error: Unexpected .map source map files found in ${TARBALL}"
+            exit 1
+          fi
           echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
