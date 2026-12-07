@@ -5,6 +5,11 @@ import {
   parseAnthropicSSE,
 } from './anthropic.js';
 import {
+  parseBedrockRequest,
+  parseBedrockResponse,
+  parseBedrockSSE,
+} from './bedrock.js';
+import {
   parseGeminiRequest,
   parseGeminiResponse,
   parseGeminiSSE,
@@ -24,6 +29,7 @@ import {
 } from './openai.js';
 
 export type { ParsedRequest, ParsedResponse };
+export { parseBedrockRequest, parseBedrockResponse, parseBedrockSSE };
 
 function hasHeader(headers: Record<string, string>, name: string): boolean {
   if (headers[name]) return true;
@@ -62,6 +68,22 @@ export function detectProvider(
 
   if (lowerPath.startsWith('/mcp') || isMcpJsonRpcPayload(body)) {
     return 'mcp';
+  }
+  if (
+    /\/model\/[^/?#]+\/converse(?:-stream)?(?:[/?#]|$)/i.test(lowerPath) ||
+    upstreamLower.includes('bedrock-runtime') ||
+    lowerPath.includes('bedrock-runtime')
+  ) {
+    return 'bedrock';
+  }
+  if (
+    lowerPath.includes('/openai/deployments/') ||
+    upstreamLower.includes('openai.azure.com') ||
+    lowerPath.includes('openai.azure.com') ||
+    (hasHeader(headers, 'api-key') &&
+      (lowerPath.includes('api-version=') || hasHeader(headers, 'api-version')))
+  ) {
+    return 'azure';
   }
   if (
     lowerPath.startsWith('/v1/messages') ||
@@ -108,13 +130,16 @@ export function parseProviderRequest(
   if (provider === 'mcp') {
     return parseMcpRequest(body);
   }
+  if (provider === 'bedrock') {
+    return parseBedrockRequest(body, endpoint);
+  }
   if (provider === 'anthropic') {
     return parseAnthropicRequest(body);
   }
   if (provider === 'gemini') {
     return parseGeminiRequest(body, endpoint);
   }
-  return parseOpenAIRequest(body);
+  return parseOpenAIRequest(body, endpoint);
 }
 
 export function parseProviderResponse(
@@ -145,6 +170,7 @@ export function parseProviderResponse(
     const raw = typeof bodyOrStream === 'string' ? bodyOrStream : JSON.stringify(bodyOrStream);
     if (provider === 'anthropic') return parseAnthropicSSE(raw);
     if (provider === 'gemini') return parseGeminiSSE(raw);
+    if (provider === 'bedrock') return parseBedrockSSE(raw);
     return parseOpenAISSE(raw);
   }
 
@@ -152,6 +178,7 @@ export function parseProviderResponse(
     if (hasSseDataLines(bodyOrStream)) {
       if (provider === 'anthropic') return parseAnthropicSSE(bodyOrStream);
       if (provider === 'gemini') return parseGeminiSSE(bodyOrStream);
+      if (provider === 'bedrock') return parseBedrockSSE(bodyOrStream);
       return parseOpenAISSE(bodyOrStream);
     }
     try {
@@ -161,13 +188,16 @@ export function parseProviderResponse(
       }
       if (provider === 'anthropic') return parseAnthropicResponse(parsedJson);
       if (provider === 'gemini') return parseGeminiResponse(parsedJson);
+      if (provider === 'bedrock') return parseBedrockResponse(parsedJson);
       return parseOpenAIResponse(parsedJson);
     } catch {
+      if (provider === 'bedrock') return parseBedrockSSE(bodyOrStream);
       return emptyParsedResponse();
     }
   }
 
   if (provider === 'anthropic') return parseAnthropicResponse(bodyOrStream);
   if (provider === 'gemini') return parseGeminiResponse(bodyOrStream);
+  if (provider === 'bedrock') return parseBedrockResponse(bodyOrStream);
   return parseOpenAIResponse(bodyOrStream);
 }

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { TraceRecord } from './types.js';
 import { GLASSBOX_VERSION } from './version.js';
 
-export type ExportFormat = 'jsonl' | 'otlp' | 'html' | 'markdown';
+export type ExportFormat = 'jsonl' | 'otlp' | 'html' | 'markdown' | 'har';
 
 export function exportTracesToJsonl(traces: TraceRecord[]): string {
   return traces.map((t) => JSON.stringify(t)).join('\n') + (traces.length > 0 ? '\n' : '');
@@ -111,6 +111,204 @@ export function exportTracesToMarkdown(traces: TraceRecord[]): string {
   }
 
   return `${lines.join('\n')}\n`;
+}
+
+const HTTP_STATUS_TEXT: Record<number, string> = {
+  200: 'OK',
+  201: 'Created',
+  202: 'Accepted',
+  204: 'No Content',
+  400: 'Bad Request',
+  401: 'Unauthorized',
+  403: 'Forbidden',
+  404: 'Not Found',
+  408: 'Request Timeout',
+  413: 'Payload Too Large',
+  422: 'Unprocessable Entity',
+  429: 'Too Many Requests',
+  499: 'Client Closed Request',
+  500: 'Internal Server Error',
+  502: 'Bad Gateway',
+  503: 'Service Unavailable',
+  504: 'Gateway Timeout',
+};
+
+function resolveHarEntryUrl(trace: TraceRecord): string {
+  const endpoint = (trace.endpoint || '/').trim();
+  if (/^https?:\/\//i.test(endpoint)) {
+    return endpoint;
+  }
+  if (endpoint.startsWith('/proxy/')) {
+    const rest = endpoint.slice('/proxy/'.length);
+    return /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
+  }
+  const providerOrigins: Record<string, string> = {
+    openai: 'https://api.openai.com',
+    anthropic: 'https://api.anthropic.com',
+    gemini: 'https://generativelanguage.googleapis.com',
+    ollama: 'http://127.0.0.1:11434',
+    azure: 'https://azure-openai.local',
+    bedrock: 'https://bedrock-runtime.amazonaws.com',
+    mcp: 'http://127.0.0.1:4318',
+    custom: 'http://127.0.0.1:4318',
+  };
+  const origin = providerOrigins[trace.provider] ?? 'http://127.0.0.1:4318';
+  const normalizedPath = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  return `${origin}${normalizedPath}`;
+}
+
+function serializeHarBody(body: unknown): string {
+  if (body === undefined || body === null) return '';
+  if (typeof body === 'string') return body;
+  try {
+    return JSON.stringify(body);
+  } catch {
+    return String(body);
+  }
+}
+
+function findHeaderValue(headers: Record<string, string> | undefined, name: string): string | undefined {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) return v;
+  }
+  return undefined;
+}
+
+export function exportTracesToHar(traces: TraceRecord[]): string {
+  const entries = traces.map((t) => {
+    const urlStr = resolveHarEntryUrl(t);
+    const queryString: Array<{ name: string; value: string }> = [];
+    try {
+      const parsedUrl = new URL(urlStr);
+      for (const [name, value] of parsedUrl.searchParams.entries()) {
+        queryString.push({ name, value });
+      }
+    } catch {
+      // Keep empty queryString if URL cannot be parsed
+    }
+
+    const reqHeadersObj = t.requestHeaders ?? {};
+    const reqHeaders = Object.entries(reqHeadersObj).map(([name, value]) => ({
+      name,
+      value: String(value),
+    }));
+    const reqMimeType = findHeaderValue(reqHeadersObj, 'content-type') || 'application/json';
+    const reqText = serializeHarBody(t.requestBody);
+    const reqBodySize = Buffer.byteLength(reqText, 'utf8');
+    const method = (t.method || 'POST').toUpperCase();
+
+    const resText = serializeHarBody(t.responseBody);
+    const resBodySize = Buffer.byteLength(resText, 'utf8');
+    const resMimeType =
+      t.streamed && typeof t.responseBody === 'string' && /(?:^|\r?\n)\s*data:/m.test(t.responseBody)
+        ? 'text/event-stream'
+        : 'application/json';
+    const resHeaders: Array<{ name: string; value: string }> = [
+      { name: 'content-type', value: resMimeType },
+      { name: 'x-glassbox-trace-id', value: t.id },
+    ];
+    if (t.cacheHit) {
+      resHeaders.push({ name: 'x-glassbox-cache', value: 'HIT' });
+    }
+
+    const rawStartMs = Date.parse(t.startedAt);
+    const startedDateTime = Number.isFinite(rawStartMs)
+      ? new Date(rawStartMs).toISOString()
+      : new Date().toISOString();
+    const totalMs = Math.max(0, Number.isFinite(t.durationMs) ? Math.round(t.durationMs) : 0);
+    const waitMs =
+      t.ttftMs !== null && Number.isFinite(t.ttftMs)
+        ? Math.max(0, Math.round(t.ttftMs))
+        : totalMs;
+    const receiveMs = Math.max(0, totalMs - waitMs);
+    const httpStatus = Number.isFinite(t.httpStatus) ? Math.trunc(t.httpStatus) : 200;
+
+    return {
+      startedDateTime,
+      time: totalMs,
+      request: {
+        method,
+        url: urlStr,
+        httpVersion: 'HTTP/1.1',
+        cookies: [],
+        headers: reqHeaders,
+        queryString,
+        headersSize: -1,
+        bodySize: reqBodySize,
+        ...(reqText || (method !== 'GET' && method !== 'HEAD')
+          ? {
+              postData: {
+                mimeType: reqMimeType,
+                text: reqText,
+              },
+            }
+          : {}),
+      },
+      response: {
+        status: httpStatus,
+        statusText: HTTP_STATUS_TEXT[httpStatus] ?? '',
+        httpVersion: 'HTTP/1.1',
+        cookies: [],
+        headers: resHeaders,
+        content: {
+          size: resBodySize,
+          mimeType: resMimeType,
+          text: resText,
+        },
+        redirectURL: '',
+        headersSize: -1,
+        bodySize: resBodySize,
+      },
+      cache: {},
+      timings: {
+        blocked: -1,
+        dns: -1,
+        connect: -1,
+        send: 0,
+        wait: waitMs,
+        receive: receiveMs,
+        ssl: -1,
+      },
+      _glassbox: {
+        traceId: t.id,
+        sessionId: t.sessionId,
+        parentTraceId: t.parentTraceId ?? null,
+        agentName: t.agentName,
+        provider: t.provider,
+        model: t.model,
+        status: t.status,
+        streamed: t.streamed,
+        cacheHit: t.cacheHit,
+        tokens: {
+          input: t.inputTokens,
+          output: t.outputTokens,
+          cached: t.cachedTokens,
+          cacheCreation: t.cacheCreationTokens ?? 0,
+          total: t.totalTokens,
+        },
+        costUsd: t.costUsd,
+        ttftMs: t.ttftMs,
+        tps: t.tps,
+        warningCount: t.warnings.length,
+      },
+    };
+  });
+
+  const har = {
+    log: {
+      version: '1.2',
+      creator: {
+        name: 'Glassbox',
+        version: GLASSBOX_VERSION,
+      },
+      pages: [],
+      entries,
+    },
+  };
+
+  return JSON.stringify(har, null, 2);
 }
 
 export function exportTracesToHtml(traces: TraceRecord[]): string {

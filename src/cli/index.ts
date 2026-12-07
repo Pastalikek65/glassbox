@@ -9,13 +9,14 @@ import {
   formatEvalMarkdown,
 } from '../core/evaluator.js';
 import {
+  exportTracesToHar,
   exportTracesToHtml,
   exportTracesToJsonl,
   exportTracesToMarkdown,
   exportTracesToOtlp,
 } from '../core/exporter.js';
 import { createDemoSeedData } from '../core/seed.js';
-import type { EvalSuite, ProxyMode } from '../core/types.js';
+import type { CassetteRecord, EvalSuite, ProxyMode } from '../core/types.js';
 import { GLASSBOX_VERSION } from '../core/version.js';
 import { GlassboxStore } from '../db/store.js';
 import { startServer } from '../server/index.js';
@@ -35,7 +36,7 @@ const C = {
 
 const VALID_PROXY_MODES = new Set<ProxyMode>(['passthrough', 'record', 'replay', 'chaos']);
 const VALID_EVAL_FORMATS = new Set(['table', 'json', 'markdown', 'md']);
-const VALID_EXPORT_FORMATS = new Set(['jsonl', 'otlp', 'html', 'markdown', 'md']);
+const VALID_EXPORT_FORMATS = new Set(['jsonl', 'otlp', 'html', 'markdown', 'md', 'har']);
 
 // Explicit boolean flags so they never greedily swallow the following positional command/arg
 const BOOLEAN_FLAGS = new Set(['help', 'version', 'json', 'demo', 'live']);
@@ -190,7 +191,8 @@ ${C.bold}COMMANDS:${C.reset}
   ${C.cyan}mcp-wrap -- <mcp-cmd...>${C.reset}    Transparent stdio JSON-RPC 2.0 MCP interceptor & tracer
   ${C.cyan}stats${C.reset}                       Print summary cost, token, and latency metrics from SQLite
   ${C.cyan}eval <suite.json>${C.reset}           Run deterministic & LLM-judge CI evals against recorded traces
-  ${C.cyan}export${C.reset}                      Export traces as JSONL, OTLP JSON, HTML, or Markdown report
+  ${C.cyan}export${C.reset}                      Export traces as JSONL, OTLP JSON, HTML, Markdown, or HAR 1.2
+  ${C.cyan}cassettes <export|import>${C.reset}   Export or import portable JSON VCR cassette bundles for CI replay
   ${C.cyan}doctor${C.reset}                      Inspect runtime, SQLite FTS5, Studio assets, keys & port
 
 ${C.bold}OPTIONS:${C.reset}
@@ -202,7 +204,7 @@ ${C.bold}OPTIONS:${C.reset}
   --url <http://...>          Target Glassbox URL for mcp-wrap (default: http://127.0.0.1:4318)
   --agent <name>              Agent name tag for wrap / mcp-wrap
   --session <id>              Session ID override (wrap / mcp-wrap) or filter (stats / eval / export)
-  --format <fmt>              Output format (eval: table|json|markdown; export: jsonl|otlp|html|markdown)
+  --format <fmt>              Output format (eval: table|json|markdown; export: jsonl|otlp|html|markdown|har)
   --live                      Enable live LLM-as-a-Judge calls for llm_judge eval assertions
   --judge-model <model>       Override LLM judge model for eval --live
   --limit <n>                 Max traces to export (default: 2000)
@@ -473,7 +475,9 @@ function cmdExport(flags: Record<string, string | boolean>): void {
         ? exportTracesToHtml(traces)
         : format === 'markdown' || format === 'md'
           ? exportTracesToMarkdown(traces)
-          : exportTracesToJsonl(traces);
+          : format === 'har'
+            ? exportTracesToHar(traces)
+            : exportTracesToJsonl(traces);
 
   if (typeof flags.out === 'string') {
     const outPath = path.resolve(flags.out);
@@ -482,6 +486,111 @@ function cmdExport(flags: Record<string, string | boolean>): void {
     console.log(`${C.green}Exported ${traces.length} traces (${format}) -> ${outPath}${C.reset}`);
   } else {
     process.stdout.write(content);
+  }
+}
+
+function cmdCassettes(
+  positionals: string[],
+  flags: Record<string, string | boolean>,
+): void {
+  const action = (positionals[0] || '').toLowerCase();
+  if (action !== 'export' && action !== 'import') {
+    console.error(
+      `${C.red}Invalid cassettes subcommand "${positionals[0] ?? ''}".${C.reset} Usage: glassbox cassettes <export|import> [file] [--db <path>] [--out <file>]`,
+    );
+    process.exit(1);
+  }
+
+  if (action === 'export') {
+    const dbPath =
+      typeof flags.db === 'string'
+        ? path.resolve(flags.db)
+        : fs.existsSync(defaultDbPath())
+          ? defaultDbPath()
+          : path.resolve(process.cwd(), '.glassbox', 'demo.db');
+
+    if (!fs.existsSync(dbPath)) {
+      console.error(`${C.red}Database not found:${C.reset} ${dbPath}`);
+      process.exit(1);
+    }
+
+    const store = new GlassboxStore(dbPath);
+    const cassettes = store.listCassettes();
+    store.close();
+
+    const bundle = {
+      format: 'glassbox-cassettes',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      cassettes,
+    };
+    const serialized = `${JSON.stringify(bundle, null, 2)}\n`;
+    const outTarget = typeof flags.out === 'string' ? flags.out : positionals[1];
+
+    if (outTarget) {
+      const outPath = path.resolve(outTarget);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, serialized, 'utf8');
+      console.log(
+        `${C.green}Exported ${cassettes.length} cassette(s) -> ${outPath}${C.reset}`,
+      );
+    } else {
+      process.stdout.write(serialized);
+    }
+    return;
+  }
+
+  const inputFile = positionals[1];
+  if (!inputFile) {
+    console.error(
+      `${C.red}Missing cassette bundle file.${C.reset} Usage: glassbox cassettes import <file> [--db <path>]`,
+    );
+    process.exit(1);
+  }
+
+  const resolvedInput = path.resolve(inputFile);
+  if (!fs.existsSync(resolvedInput)) {
+    console.error(`${C.red}Cassette file not found:${C.reset} ${resolvedInput}`);
+    process.exit(1);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(resolvedInput, 'utf8'));
+  } catch (err) {
+    console.error(
+      `${C.red}Failed to parse cassette JSON (${resolvedInput}):${C.reset} ${(err as Error).message}`,
+    );
+    process.exit(1);
+  }
+
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : parsed &&
+        typeof parsed === 'object' &&
+        Array.isArray((parsed as Record<string, unknown>).cassettes)
+      ? ((parsed as Record<string, unknown>).cassettes as unknown[])
+      : null;
+
+  if (!rawList) {
+    console.error(
+      `${C.red}Invalid cassette file:${C.reset} expected a JSON array or a bundle object with a "cassettes" array.`,
+    );
+    process.exit(1);
+  }
+
+  const dbPath =
+    typeof flags.db === 'string' ? path.resolve(flags.db) : defaultDbPath();
+  const store = new GlassboxStore(dbPath);
+  const { importedCount, skippedCount } = store.importCassettes(rawList as CassetteRecord[]);
+  store.close();
+
+  if (flags.json) {
+    console.log(JSON.stringify({ ok: true, dbPath, importedCount, skippedCount }, null, 2));
+  } else {
+    console.log(
+      `${C.green}Imported ${importedCount} cassette(s)${C.reset} (${skippedCount} skipped) -> ${dbPath}`,
+    );
   }
 }
 
@@ -627,6 +736,9 @@ async function main(): Promise<void> {
       break;
     case 'export':
       cmdExport(flags);
+      break;
+    case 'cassettes':
+      cmdCassettes(positionals, flags);
       break;
     case 'doctor':
       await cmdDoctor(flags);

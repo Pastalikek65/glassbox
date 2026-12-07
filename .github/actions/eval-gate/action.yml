@@ -1,0 +1,218 @@
+name: 'Glassbox Eval Gate'
+description: 'Run deterministic & LLM-judge Glassbox CI eval suites, publish a Job Summary, and post a sticky PR report comment.'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  suite:
+    description: 'Path to the Glassbox eval suite JSON file'
+    required: true
+  db:
+    description: 'Optional path to a Glassbox SQLite database file (defaults to .glassbox/glassbox.db or demo fallback)'
+    required: false
+    default: ''
+  glassbox-version:
+    description: 'Version of glassbox-dev to run via npx (e.g. "latest", "1.0.0", or "local" to use ./dist/cli/index.js)'
+    required: false
+    default: 'latest'
+  comment-pr:
+    description: 'Create or update a sticky pull request comment with the Markdown eval report ("true" or "false")'
+    required: false
+    default: 'true'
+  github-token:
+    description: 'GitHub token with pull-requests: write permission for posting sticky PR comments'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  passed:
+    description: '"true" if all eval cases passed, otherwise "false"'
+    value: ${{ steps.run-eval.outputs.passed }}
+  report-path:
+    description: 'Absolute path to the generated Markdown eval report'
+    value: ${{ steps.run-eval.outputs.report-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run Glassbox Eval Suite
+      id: run-eval
+      shell: bash
+      env:
+        INPUT_SUITE: ${{ inputs.suite }}
+        INPUT_DB: ${{ inputs.db }}
+        INPUT_GLASSBOX_VERSION: ${{ inputs.glassbox-version }}
+      run: |
+        node - <<'EOF'
+        const { spawnSync } = require('node:child_process');
+        const fs = require('node:fs');
+        const os = require('node:os');
+        const path = require('node:path');
+
+        const [major, minor] = process.versions.node.split('.').map(Number);
+        if (major < 22 || (major === 22 && minor < 5)) {
+          console.error(`::error::Glassbox Eval Gate requires Node.js >= 22.5.0 (found v${process.versions.node}).`);
+          process.exit(1);
+        }
+
+        const suite = (process.env.INPUT_SUITE || '').trim();
+        if (!suite) {
+          console.error('::error::Input "suite" is required.');
+          process.exit(1);
+        }
+
+        const db = (process.env.INPUT_DB || '').trim();
+        const version = (process.env.INPUT_GLASSBOX_VERSION || 'latest').trim();
+
+        const evalArgs = ['eval', suite, '--format', 'markdown'];
+        if (db) {
+          evalArgs.push('--db', db);
+        }
+
+        const localCli = path.resolve(process.cwd(), 'dist', 'cli', 'index.js');
+        let result;
+        if (version === 'local' && fs.existsSync(localCli)) {
+          result = spawnSync(process.execPath, [localCli, ...evalArgs], {
+            encoding: 'utf8',
+            env: process.env,
+          });
+        } else {
+          const pkgSpec = version && version !== 'local' ? `glassbox-dev@${version}` : 'glassbox-dev@latest';
+          const isWin = process.platform === 'win32';
+          const cmd = isWin ? 'cmd.exe' : 'npx';
+          const args = isWin
+            ? ['/d', '/s', '/c', 'npx.cmd', '--yes', pkgSpec, ...evalArgs]
+            : ['--yes', pkgSpec, ...evalArgs];
+          result = spawnSync(cmd, args, {
+            encoding: 'utf8',
+            env: process.env,
+          });
+        }
+
+        const exitCode = typeof result.status === 'number' ? result.status : 1;
+        const passed = exitCode === 0;
+        const stdout = (result.stdout || '').trim();
+        const stderr = (result.stderr || '').trim();
+
+        const reportBody =
+          stdout ||
+          [
+            '# Eval Report: Execution Failed',
+            '',
+            `- **Suite:** \`${suite}\``,
+            `- **Exit Code:** \`${exitCode}\``,
+            stderr ? `\n\`\`\`text\n${stderr}\n\`\`\`` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+
+        const reportDir = process.env.RUNNER_TEMP || os.tmpdir();
+        const reportPath = path.join(reportDir, 'glassbox-eval-report.md');
+        fs.mkdirSync(reportDir, { recursive: true });
+        fs.writeFileSync(reportPath, `${reportBody}\n`, 'utf8');
+
+        if (stdout) console.log(stdout);
+        if (stderr) console.error(stderr);
+
+        if (process.env.GITHUB_STEP_SUMMARY) {
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${reportBody}\n\n`, 'utf8');
+        }
+
+        if (process.env.GITHUB_OUTPUT) {
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `passed=${passed ? 'true' : 'false'}\nreport-path=${reportPath}\nexit-code=${exitCode}\n`,
+            'utf8',
+          );
+        }
+        EOF
+
+    - name: Post or Update Sticky PR Comment
+      if: inputs.comment-pr == 'true' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        EVAL_PASSED: ${{ steps.run-eval.outputs.passed }}
+        REPORT_PATH: ${{ steps.run-eval.outputs.report-path }}
+      run: |
+        node - <<'EOF'
+        const fs = require('node:fs');
+
+        async function main() {
+          const token = process.env.GITHUB_TOKEN;
+          const repoFull = process.env.GITHUB_REPOSITORY;
+          const eventPath = process.env.GITHUB_EVENT_PATH;
+          const reportPath = process.env.REPORT_PATH;
+          const apiBase = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
+
+          if (!token || !repoFull || !eventPath || !reportPath || !fs.existsSync(eventPath) || !fs.existsSync(reportPath)) {
+            console.log('Skipping sticky PR comment: missing GitHub event context or token.');
+            return;
+          }
+
+          const event = JSON.parse(fs.readFileSync(eventPath, 'utf8'));
+          const prNumber = event?.pull_request?.number ?? event?.number;
+          if (!prNumber) {
+            console.log('Skipping sticky PR comment: no pull request number in event payload.');
+            return;
+          }
+
+          const marker = '<!-- glassbox-eval-gate -->';
+          const statusBadge = process.env.EVAL_PASSED === 'true' ? 'PASSED' : 'FAILED';
+          const report = fs.readFileSync(reportPath, 'utf8').trim();
+          const body = `${marker}\n### Glassbox Eval Gate — ${statusBadge}\n\n${report}\n`;
+
+          const headers = {
+            authorization: `Bearer ${token}`,
+            accept: 'application/vnd.github+json',
+            'content-type': 'application/json',
+            'x-github-api-version': '2022-11-28',
+            'user-agent': 'glassbox-eval-gate',
+          };
+
+          const commentsUrl = `${apiBase}/repos/${repoFull}/issues/${prNumber}/comments?per_page=100`;
+          const listRes = await fetch(commentsUrl, { headers });
+          if (!listRes.ok) {
+            console.log(`::warning::Could not list PR comments (HTTP ${listRes.status}); skipping sticky comment.`);
+            return;
+          }
+
+          const comments = await listRes.json();
+          const existing = Array.isArray(comments)
+            ? comments.find((c) => typeof c?.body === 'string' && c.body.includes(marker))
+            : null;
+
+          const targetUrl = existing
+            ? `${apiBase}/repos/${repoFull}/issues/comments/${existing.id}`
+            : `${apiBase}/repos/${repoFull}/issues/${prNumber}/comments`;
+          const method = existing ? 'PATCH' : 'POST';
+
+          const writeRes = await fetch(targetUrl, {
+            method,
+            headers,
+            body: JSON.stringify({ body }),
+          });
+
+          if (!writeRes.ok) {
+            console.log(`::warning::Could not ${method} sticky PR comment (HTTP ${writeRes.status}).`);
+            return;
+          }
+          console.log(`${existing ? 'Updated' : 'Created'} sticky Glassbox Eval Gate comment on PR #${prNumber}.`);
+        }
+
+        main().catch((err) => {
+          console.log(`::warning::Sticky PR comment failed: ${err.message}`);
+        });
+        EOF
+
+    - name: Enforce Eval Gate Exit Code
+      shell: bash
+      env:
+        EVAL_EXIT_CODE: ${{ steps.run-eval.outputs.exit-code }}
+      run: |
+        code="${EVAL_EXIT_CODE:-1}"
+        if [ "$code" != "0" ]; then
+          echo "::error::Glassbox Eval Gate failed with exit code ${code}."
+          exit "$code"
+        fi

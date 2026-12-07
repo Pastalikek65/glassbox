@@ -444,3 +444,91 @@ export function analyzeSessionCacheHealth(traces: TraceRecord[]): {
     breaks,
   };
 }
+
+function hasCacheControlMarker(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const cc = (value as Record<string, unknown>).cache_control;
+  return Boolean(cc && typeof cc === 'object' && !Array.isArray(cc));
+}
+
+/**
+ * Lints Anthropic Messages API request payloads for prompt-caching breakpoint
+ * mistakes: exceeding Anthropic's 4-breakpoint maximum or sending large (>= 1024 token)
+ * prompts with zero `cache_control` breakpoints.
+ */
+export function lintAnthropicCacheControl(
+  requestBody: unknown,
+  estimatedPromptTokens: number,
+  model: string,
+): DiagnosticWarning[] {
+  if (!requestBody || typeof requestBody !== 'object' || Array.isArray(requestBody)) {
+    return [];
+  }
+
+  const body = requestBody as Record<string, unknown>;
+  let cacheControlCount = 0;
+
+  if (hasCacheControlMarker(body)) {
+    cacheControlCount++;
+  }
+
+  if (Array.isArray(body.system)) {
+    for (const block of body.system) {
+      if (hasCacheControlMarker(block)) {
+        cacheControlCount++;
+      }
+    }
+  }
+
+  if (Array.isArray(body.tools)) {
+    for (const tool of body.tools) {
+      if (hasCacheControlMarker(tool)) {
+        cacheControlCount++;
+      }
+    }
+  }
+
+  if (Array.isArray(body.messages)) {
+    for (const rawMsg of body.messages) {
+      if (!rawMsg || typeof rawMsg !== 'object') continue;
+      const msg = rawMsg as Record<string, unknown>;
+      if (!Array.isArray(msg.content)) continue;
+      for (const block of msg.content) {
+        if (hasCacheControlMarker(block)) {
+          cacheControlCount++;
+        }
+      }
+    }
+  }
+
+  const warnings: DiagnosticWarning[] = [];
+
+  if (cacheControlCount > 4) {
+    warnings.push({
+      code: 'CACHE_CONTROL_INVALID',
+      severity: 'critical',
+      title: `Too many Anthropic cache_control breakpoints (${cacheControlCount}/4 max)`,
+      detail: `Request declares ${cacheControlCount} cache_control breakpoints across system, tools, and messages. Anthropic enforces a hard limit of 4 cache breakpoints per request and rejects excess breakpoints with HTTP 400.`,
+      recommendation:
+        'Reduce to at most 4 cache_control: { "type": "ephemeral" } breakpoints — typically on the last tool definition, the end of your static system prompt, and up to 2 stable conversation turns.',
+      metricValue: cacheControlCount,
+    });
+  } else if (cacheControlCount === 0 && estimatedPromptTokens >= 1024) {
+    const pricing = resolveModelPricing(model, 'anthropic');
+    const perTokenSavings = Math.max(0, pricing.inputPer1M - pricing.cachedInputPer1M) / 1_000_000;
+    const estimatedSavingsUsd =
+      Math.round(estimatedPromptTokens * perTokenSavings * 1_000_000) / 1_000_000;
+
+    warnings.push({
+      code: 'CACHE_CONTROL_MISSED',
+      severity: 'warn',
+      title: `Anthropic prompt caching disabled (~${Math.round(estimatedPromptTokens).toLocaleString()} input tokens)`,
+      detail: `Request sends ~${Math.round(estimatedPromptTokens).toLocaleString()} prompt tokens to ${model || 'Claude'} with zero cache_control breakpoints. Enabling ephemeral prompt caching could save ~$${estimatedSavingsUsd.toFixed(5)} per turn on cache hits.`,
+      recommendation:
+        'Add cache_control: { "type": "ephemeral" } to the final block of your system array or last tool definition so Anthropic caches the shared prompt prefix.',
+      metricValue: estimatedSavingsUsd,
+    });
+  }
+
+  return warnings;
+}

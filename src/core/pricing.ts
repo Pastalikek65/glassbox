@@ -244,6 +244,77 @@ export const MODEL_PRICING: Record<string, ModelPricing> = {
     cachedInputPer1M: 0.14,
     contextLimit: 128_000,
   },
+  // AWS Bedrock (Anthropic Claude & Amazon Nova)
+  'anthropic.claude-opus-4-5': {
+    provider: 'bedrock',
+    inputPer1M: 5.0,
+    outputPer1M: 25.0,
+    cachedInputPer1M: 0.5,
+    contextLimit: 200_000,
+  },
+  'anthropic.claude-sonnet-4-5': {
+    provider: 'bedrock',
+    inputPer1M: 3.0,
+    outputPer1M: 15.0,
+    cachedInputPer1M: 0.3,
+    contextLimit: 200_000,
+  },
+  'anthropic.claude-sonnet-4': {
+    provider: 'bedrock',
+    inputPer1M: 3.0,
+    outputPer1M: 15.0,
+    cachedInputPer1M: 0.3,
+    contextLimit: 200_000,
+  },
+  'anthropic.claude-haiku-4-5': {
+    provider: 'bedrock',
+    inputPer1M: 1.0,
+    outputPer1M: 5.0,
+    cachedInputPer1M: 0.1,
+    contextLimit: 200_000,
+  },
+  'anthropic.claude-3-7-sonnet': {
+    provider: 'bedrock',
+    inputPer1M: 3.0,
+    outputPer1M: 15.0,
+    cachedInputPer1M: 0.3,
+    contextLimit: 200_000,
+  },
+  'anthropic.claude-3-5-sonnet': {
+    provider: 'bedrock',
+    inputPer1M: 3.0,
+    outputPer1M: 15.0,
+    cachedInputPer1M: 0.3,
+    contextLimit: 200_000,
+  },
+  'anthropic.claude-3-5-haiku': {
+    provider: 'bedrock',
+    inputPer1M: 0.8,
+    outputPer1M: 4.0,
+    cachedInputPer1M: 0.08,
+    contextLimit: 200_000,
+  },
+  'amazon.nova-pro': {
+    provider: 'bedrock',
+    inputPer1M: 0.8,
+    outputPer1M: 3.2,
+    cachedInputPer1M: 0.2,
+    contextLimit: 300_000,
+  },
+  'amazon.nova-lite': {
+    provider: 'bedrock',
+    inputPer1M: 0.06,
+    outputPer1M: 0.24,
+    cachedInputPer1M: 0.015,
+    contextLimit: 300_000,
+  },
+  'amazon.nova-micro': {
+    provider: 'bedrock',
+    inputPer1M: 0.035,
+    outputPer1M: 0.14,
+    cachedInputPer1M: 0.00875,
+    contextLimit: 128_000,
+  },
 };
 
 const OLLAMA_TAG_PATTERNS = [
@@ -265,10 +336,14 @@ let runtimeCustomPricing: Record<string, ModelPricing> = {};
 
 function normalizeModelKey(raw: string): string {
   let s = (raw || '').trim().toLowerCase();
-  // Strip common gateway/provider prefixes (e.g., "openai/gpt-5", "anthropic/claude-sonnet-4.5", "models/gemini-2.5-flash")
-  s = s.replace(/^(?:openai|anthropic|google|gemini|deepseek|models)\//i, '');
+  // Strip common gateway/provider prefixes (e.g., "openai/gpt-5", "anthropic/claude-sonnet-4.5", "bedrock/...", "models/gemini-2.5-flash")
+  s = s.replace(/^(?:openai|anthropic|google|gemini|deepseek|bedrock|azure|models)\//i, '');
+  // Strip AWS Bedrock cross-region inference profile prefixes (e.g., "us.", "eu.", "ap.", "global.")
+  s = s.replace(/^(?:us|eu|ap|global|au|ca|jp|us-gov)\.(?=[a-z0-9-]+\.)/i, '');
+  // Strip AWS Bedrock version / provisioned context suffixes (e.g., "-v1:0", "-v2:0", ":0", ":0:300k")
+  s = s.replace(/(?:-v\d+)?:\d+(?::\d+k)?$/i, '');
   // Normalize dot-style Claude versions (e.g., claude-sonnet-4.5 -> claude-sonnet-4-5)
-  s = s.replace(/^(claude-(?:opus|sonnet|haiku)-\d)\.(\d)/i, '$1-$2');
+  s = s.replace(/^((?:anthropic\.)?claude-(?:opus|sonnet|haiku)-\d)\.(\d)/i, '$1-$2');
   return s;
 }
 

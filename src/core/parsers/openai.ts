@@ -96,9 +96,22 @@ function extractErrorMessage(err: unknown): string {
   return String(err);
 }
 
-export function parseOpenAIRequest(body: unknown): ParsedRequest {
+export function parseOpenAIRequest(body: unknown, endpoint = ''): ParsedRequest {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
-  const model = typeof b.model === 'string' ? b.model : 'unknown';
+  let model = typeof b.model === 'string' && b.model.trim() ? b.model : '';
+  if (!model && endpoint) {
+    const azureMatch = endpoint.match(/\/openai\/deployments\/([^/?#]+)\//i);
+    if (azureMatch?.[1]) {
+      try {
+        model = decodeURIComponent(azureMatch[1]);
+      } catch {
+        model = azureMatch[1];
+      }
+    }
+  }
+  if (!model) {
+    model = 'unknown';
+  }
   const temperature = typeof b.temperature === 'number' ? b.temperature : null;
   const stream = Boolean(b.stream);
 
