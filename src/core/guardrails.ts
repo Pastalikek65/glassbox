@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { validateProxyTargetUrl } from './security.js';
 import type { GuardrailAlert, GuardrailConfig, TraceRecord } from './types.js';
 
 export const DEFAULT_GUARDRAIL_CONFIG: GuardrailConfig = {
@@ -17,6 +18,63 @@ export interface PreRequestGuardrailDecision {
   reason?: string;
   metricValue?: number;
   threshold?: number;
+}
+
+const DEFAULT_ALERT_COOLDOWN_MS = 5 * 60_000;
+const recentAlertEmissions = new Map<string, number>();
+
+export function buildGuardrailAlertDedupKey(alert: Pick<GuardrailAlert, 'rule' | 'sessionId' | 'createdAt' | 'title'>): string {
+  const day = (alert.createdAt || new Date().toISOString()).slice(0, 10);
+  if (alert.rule === 'DAILY_BUDGET') {
+    return `DAILY_BUDGET::${day}`;
+  }
+  if (alert.rule === 'SESSION_BUDGET') {
+    return `SESSION_BUDGET::${alert.sessionId || 'global'}::${day}`;
+  }
+  if (alert.rule === 'TOOL_LOOP') {
+    return `TOOL_LOOP::${alert.sessionId || 'global'}::${alert.title}`;
+  }
+  return `${alert.rule}::${alert.sessionId || 'global'}::${alert.title}`;
+}
+
+export function shouldSuppressDuplicateAlert(
+  alert: Pick<GuardrailAlert, 'rule' | 'sessionId' | 'createdAt' | 'title'>,
+  cooldownMs = DEFAULT_ALERT_COOLDOWN_MS,
+  nowMs = Date.now(),
+): boolean {
+  if (cooldownMs <= 0) return false;
+  const key = buildGuardrailAlertDedupKey(alert);
+  const lastEmitted = recentAlertEmissions.get(key);
+  if (lastEmitted !== undefined && nowMs - lastEmitted < cooldownMs) {
+    return true;
+  }
+  recentAlertEmissions.set(key, nowMs);
+  // Prevent unbounded growth on long-running servers
+  if (recentAlertEmissions.size > 1000) {
+    for (const [k, ts] of recentAlertEmissions.entries()) {
+      if (nowMs - ts >= cooldownMs) {
+        recentAlertEmissions.delete(k);
+      }
+    }
+  }
+  return false;
+}
+
+export function deduplicateGuardrailAlerts(
+  alerts: GuardrailAlert[],
+  cooldownMs = DEFAULT_ALERT_COOLDOWN_MS,
+  nowMs = Date.now(),
+): GuardrailAlert[] {
+  return alerts.filter((alert) => {
+    if (alert.rule === 'SESSION_BUDGET' || alert.rule === 'DAILY_BUDGET') {
+      return !shouldSuppressDuplicateAlert(alert, cooldownMs, nowMs);
+    }
+    return true;
+  });
+}
+
+export function resetGuardrailAlertCooldowns(): void {
+  recentAlertEmissions.clear();
 }
 
 export function evaluatePreRequestGuardrail(
@@ -137,21 +195,30 @@ export function evaluatePostTraceGuardrails(
 export async function dispatchAlertWebhook(
   webhookUrl: string,
   alert: GuardrailAlert,
+  allowPrivate = false,
 ): Promise<{ ok: boolean; status?: number; error?: string }> {
   const trimmed = (webhookUrl || '').trim();
   if (!trimmed) return { ok: false, error: 'Webhook URL is empty' };
+
+  const ssrf = validateProxyTargetUrl(trimmed, allowPrivate);
+  if (!ssrf.allowed) {
+    return { ok: false, error: ssrf.reason || 'Webhook URL blocked by SSRF guard' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
     const res = await fetch(trimmed, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'user-agent': 'glassbox-guardrails/2.0' },
       body: JSON.stringify({ event: 'glassbox.guardrail.alert', alert }),
       signal: controller.signal,
+      redirect: 'manual',
     });
-    clearTimeout(timer);
     return { ok: res.ok, status: res.status };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
+  } finally {
+    clearTimeout(timer);
   }
 }

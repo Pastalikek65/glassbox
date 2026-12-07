@@ -194,6 +194,7 @@ function buildTrace(spec: SeedSpec): TraceRecord {
     costUsd,
     outputText: spec.status === 'error' || spec.status === 'chaos_injected' ? undefined : resRedacted.redacted.outputText,
     outputToolCallsCount: spec.outputToolCalls?.length ?? 0,
+    outputToolCalls: spec.outputToolCalls ?? [],
     redactionCount: totalRedactions,
   });
 
@@ -923,7 +924,28 @@ export function createDemoSeedData(): {
     }
   }
 
-  // Build recorded cassettes from representative traces
+  // Build recorded cassettes from representative traces (with valid SSE chunks for streamed traces)
+  const buildDemoSseChunks = (t: TraceRecord): string[] => {
+    const text = t.outputText || '';
+    const mid = Math.max(1, Math.floor(text.length / 2));
+    const part1 = text.slice(0, mid);
+    const part2 = text.slice(mid);
+    if (t.provider === 'anthropic') {
+      return [
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: `msg_${t.id}`, model: t.model, usage: { input_tokens: t.inputTokens, cache_read_input_tokens: t.cachedTokens } } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: part1 } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: part2 } })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', usage: { output_tokens: t.outputTokens } })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+      ];
+    }
+    return [
+      `data: ${JSON.stringify({ id: `chatcmpl_${t.id}`, object: 'chat.completion.chunk', model: t.model, choices: [{ index: 0, delta: { role: 'assistant', content: part1 } }] })}\n\n`,
+      `data: ${JSON.stringify({ id: `chatcmpl_${t.id}`, object: 'chat.completion.chunk', model: t.model, choices: [{ index: 0, delta: { content: part2 }, finish_reason: 'stop' }], usage: { prompt_tokens: t.inputTokens, completion_tokens: t.outputTokens } })}\n\n`,
+      'data: [DONE]\n\n',
+    ];
+  };
+
   const now = new Date().toISOString();
   const cassettes: CassetteRecord[] = [traces[3]!, traces[9]!, traces[11]!].map((t, i) => ({
     id: `cas_demo_0${i + 1}`,
@@ -942,9 +964,11 @@ export function createDemoSeedData(): {
     endpoint: t.endpoint,
     streamed: t.streamed,
     httpStatus: t.httpStatus,
-    responseHeaders: { 'content-type': 'application/json' },
+    responseHeaders: {
+      'content-type': t.streamed ? 'text/event-stream; charset=utf-8' : 'application/json',
+    },
     responseBody: t.responseBody,
-    sseChunks: null,
+    sseChunks: t.streamed ? buildDemoSseChunks(t) : null,
     inputTokens: t.inputTokens,
     outputTokens: t.outputTokens,
     hitCount: i === 1 ? 4 : 1,

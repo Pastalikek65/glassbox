@@ -9,7 +9,8 @@ export interface DiffComputation {
 }
 
 /**
- * Line-level LCS diff algorithm. Handles typical LLM response lengths cleanly.
+ * Line-level LCS diff algorithm with common prefix/suffix stripping.
+ * Keeps large responses fast while remaining accurate on localized edits.
  */
 export function computeLineDiff(beforeText: string, afterText: string): DiffComputation {
   const a = beforeText ? beforeText.split(/\r?\n/) : [];
@@ -25,11 +26,92 @@ export function computeLineDiff(beforeText: string, afterText: string): DiffComp
     };
   }
 
-  // Guard against huge responses (> 1200 lines) by falling back to prefix/suffix line match
-  if (a.length * b.length > 1_000_000) {
-    return fastLargeDiff(a, b);
+  // Strip common prefix and suffix lines first so localized edits in huge files stay O(n)
+  let prefixLen = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefixLen < minLen && a[prefixLen] === b[prefixLen]) {
+    prefixLen++;
   }
 
+  let suffixLen = 0;
+  while (
+    suffixLen < minLen - prefixLen &&
+    a[a.length - 1 - suffixLen] === b[b.length - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+
+  const lines: DiffLine[] = [];
+  let leftLine = 1;
+  let rightLine = 1;
+  let addedLines = 0;
+  let removedLines = 0;
+  let unchangedLines = 0;
+
+  for (let p = 0; p < prefixLen; p++) {
+    lines.push({
+      type: 'equal',
+      text: a[p]!,
+      leftLine: leftLine++,
+      rightLine: rightLine++,
+    });
+    unchangedLines++;
+  }
+
+  const midA = a.slice(prefixLen, a.length - suffixLen);
+  const midB = b.slice(prefixLen, b.length - suffixLen);
+
+  if (midA.length > 0 || midB.length > 0) {
+    const midResult =
+      midA.length * midB.length > 1_000_000
+        ? fastLargeDiff(midA, midB, leftLine, rightLine)
+        : computeLcsDiff(midA, midB, leftLine, rightLine);
+
+    lines.push(...midResult.lines);
+    addedLines += midResult.addedLines;
+    removedLines += midResult.removedLines;
+    unchangedLines += midResult.unchangedLines;
+    leftLine = midResult.nextLeftLine;
+    rightLine = midResult.nextRightLine;
+  }
+
+  for (let s = a.length - suffixLen; s < a.length; s++) {
+    lines.push({
+      type: 'equal',
+      text: a[s]!,
+      leftLine: leftLine++,
+      rightLine: rightLine++,
+    });
+    unchangedLines++;
+  }
+
+  const maxTotal = Math.max(1, unchangedLines + Math.max(addedLines, removedLines));
+  const similarityPct = Math.round((unchangedLines / maxTotal) * 1000) / 10;
+
+  return {
+    lines,
+    addedLines,
+    removedLines,
+    unchangedLines,
+    similarityPct,
+  };
+}
+
+interface MidDiffResult {
+  lines: DiffLine[];
+  addedLines: number;
+  removedLines: number;
+  unchangedLines: number;
+  nextLeftLine: number;
+  nextRightLine: number;
+}
+
+function computeLcsDiff(
+  a: string[],
+  b: string[],
+  startLeft: number,
+  startRight: number,
+): MidDiffResult {
   const m = a.length;
   const n = b.length;
   const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
@@ -49,8 +131,8 @@ export function computeLineDiff(beforeText: string, afterText: string): DiffComp
   const lines: DiffLine[] = [];
   let i = 0;
   let j = 0;
-  let leftLine = 1;
-  let rightLine = 1;
+  let leftLine = startLeft;
+  let rightLine = startRight;
   let addedLines = 0;
   let removedLines = 0;
   let unchangedLines = 0;
@@ -109,22 +191,25 @@ export function computeLineDiff(beforeText: string, afterText: string): DiffComp
     j++;
   }
 
-  const maxTotal = Math.max(1, unchangedLines + Math.max(addedLines, removedLines));
-  const similarityPct = Math.round((unchangedLines / maxTotal) * 1000) / 10;
-
   return {
     lines,
     addedLines,
     removedLines,
     unchangedLines,
-    similarityPct,
+    nextLeftLine: leftLine,
+    nextRightLine: rightLine,
   };
 }
 
-function fastLargeDiff(a: string[], b: string[]): DiffComputation {
+function fastLargeDiff(
+  a: string[],
+  b: string[],
+  startLeft: number,
+  startRight: number,
+): MidDiffResult {
   const lines: DiffLine[] = [];
-  let leftLine = 1;
-  let rightLine = 1;
+  let leftLine = startLeft;
+  let rightLine = startRight;
   let addedLines = 0;
   let removedLines = 0;
   let unchangedLines = 0;
@@ -148,12 +233,12 @@ function fastLargeDiff(a: string[], b: string[]): DiffComputation {
     }
   }
 
-  const maxTotal = Math.max(1, unchangedLines + Math.max(addedLines, removedLines));
   return {
     lines,
     addedLines,
     removedLines,
     unchangedLines,
-    similarityPct: Math.round((unchangedLines / maxTotal) * 1000) / 10,
+    nextLeftLine: leftLine,
+    nextRightLine: rightLine,
   };
 }

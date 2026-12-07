@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import type { TraceRecord } from './types.js';
 import { GLASSBOX_VERSION } from './version.js';
 
-export type ExportFormat = 'jsonl' | 'otlp' | 'html';
+export type ExportFormat = 'jsonl' | 'otlp' | 'html' | 'markdown';
 
 export function exportTracesToJsonl(traces: TraceRecord[]): string {
   return traces.map((t) => JSON.stringify(t)).join('\n') + (traces.length > 0 ? '\n' : '');
@@ -9,8 +10,33 @@ export function exportTracesToJsonl(traces: TraceRecord[]): string {
 
 export function exportTracesToOtlp(traces: TraceRecord[]): string {
   const spans = traces.map((t) => {
-    const startNs = BigInt(new Date(t.startedAt).getTime()) * 1_000_000n;
-    const endNs = startNs + BigInt(Math.max(1, t.durationMs)) * 1_000_000n;
+    const rawStartMs = new Date(t.startedAt).getTime();
+    const startMs = Number.isFinite(rawStartMs) ? Math.round(rawStartMs) : Date.now();
+    const durationMs = Math.max(1, Number.isFinite(t.durationMs) ? Math.round(t.durationMs) : 1);
+    const startNs = BigInt(startMs) * 1_000_000n;
+    const endNs = startNs + BigInt(durationMs) * 1_000_000n;
+
+    const attributes: Array<{
+      key: string;
+      value: { stringValue?: string; intValue?: string; doubleValue?: number };
+    }> = [
+      { key: 'gen_ai.system', value: { stringValue: t.provider } },
+      { key: 'gen_ai.operation.name', value: { stringValue: t.provider === 'mcp' ? 'execute_tool' : 'chat' } },
+      { key: 'gen_ai.request.model', value: { stringValue: t.model } },
+      { key: 'gen_ai.usage.input_tokens', value: { intValue: String(Math.round(t.inputTokens)) } },
+      { key: 'gen_ai.usage.output_tokens', value: { intValue: String(Math.round(t.outputTokens)) } },
+      { key: 'glassbox.cost_usd', value: { doubleValue: t.costUsd } },
+      { key: 'glassbox.session_id', value: { stringValue: t.sessionId } },
+      { key: 'glassbox.agent_name', value: { stringValue: t.agentName } },
+      { key: 'http.status_code', value: { intValue: String(Math.round(t.httpStatus)) } },
+    ];
+
+    if (t.cachedTokens > 0) {
+      attributes.push({
+        key: 'gen_ai.usage.cache_read.input_tokens',
+        value: { intValue: String(Math.round(t.cachedTokens)) },
+      });
+    }
 
     return {
       traceId: toHexId(t.sessionId, 32),
@@ -20,16 +46,7 @@ export function exportTracesToOtlp(traces: TraceRecord[]): string {
       kind: 3, // CLIENT
       startTimeUnixNano: startNs.toString(),
       endTimeUnixNano: endNs.toString(),
-      attributes: [
-        { key: 'gen_ai.system', value: { stringValue: t.provider } },
-        { key: 'gen_ai.request.model', value: { stringValue: t.model } },
-        { key: 'gen_ai.usage.input_tokens', value: { intValue: String(t.inputTokens) } },
-        { key: 'gen_ai.usage.output_tokens', value: { intValue: String(t.outputTokens) } },
-        { key: 'glassbox.cost_usd', value: { doubleValue: t.costUsd } },
-        { key: 'glassbox.session_id', value: { stringValue: t.sessionId } },
-        { key: 'glassbox.agent_name', value: { stringValue: t.agentName } },
-        { key: 'http.status_code', value: { intValue: String(t.httpStatus) } },
-      ],
+      attributes,
       status: {
         code: t.status === 'error' || t.status === 'chaos_injected' ? 2 : 1,
         message: t.errorMessage ?? undefined,
@@ -59,6 +76,43 @@ export function exportTracesToOtlp(traces: TraceRecord[]): string {
   return JSON.stringify(payload, null, 2);
 }
 
+export function exportTracesToMarkdown(traces: TraceRecord[]): string {
+  const totalCost = traces.reduce((acc, t) => acc + t.costUsd, 0);
+  const totalTokens = traces.reduce((acc, t) => acc + t.totalTokens, 0);
+  const totalCached = traces.reduce((acc, t) => acc + t.cachedTokens, 0);
+  const errorCount = traces.filter(
+    (t) => t.status === 'error' || t.status === 'chaos_injected',
+  ).length;
+  const warningCount = traces.reduce((acc, t) => acc + t.warnings.length, 0);
+
+  const lines: string[] = [
+    '# Glassbox AI Trace Report',
+    '',
+    `- **Generated:** ${new Date().toISOString()}`,
+    `- **Traces:** ${traces.length}`,
+    `- **Total Tokens:** ${totalTokens.toLocaleString()} (${totalCached.toLocaleString()} cached)`,
+    `- **Total Cost:** $${totalCost.toFixed(5)}`,
+    `- **Errors:** ${errorCount} · **Diagnostic Warnings:** ${warningCount}`,
+    '',
+    '| Trace ID | Agent | Provider | Model | Status | Latency | Tokens | Cost | Preview |',
+    '| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |',
+  ];
+
+  for (const t of traces) {
+    const preview = escapeMarkdownCell(
+      (t.outputText || t.errorMessage || t.messages.findLast((m) => m.role === 'user')?.content || '').slice(
+        0,
+        90,
+      ),
+    );
+    lines.push(
+      `| \`${escapeMarkdownCell(t.id)}\` | ${escapeMarkdownCell(t.agentName)} | ${escapeMarkdownCell(t.provider)} | \`${escapeMarkdownCell(t.model)}\` | ${escapeMarkdownCell(t.status)} | ${Math.round(t.durationMs)}ms | ${t.totalTokens.toLocaleString()} | $${t.costUsd.toFixed(5)} | ${preview} |`,
+    );
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
 export function exportTracesToHtml(traces: TraceRecord[]): string {
   const totalCost = traces.reduce((acc, t) => acc + t.costUsd, 0);
   const totalTokens = traces.reduce((acc, t) => acc + t.totalTokens, 0);
@@ -77,7 +131,7 @@ export function exportTracesToHtml(traces: TraceRecord[]): string {
         <td><span class="badge">${escapeHtml(t.provider)}</span></td>
         <td><code>${escapeHtml(t.model)}</code></td>
         <td><span class="status status-${escapeHtml(t.status)}">${escapeHtml(t.status)}</span></td>
-        <td class="num">${t.durationMs}ms</td>
+        <td class="num">${Math.round(t.durationMs)}ms</td>
         <td class="num">${t.totalTokens.toLocaleString()}</td>
         <td class="num">$${t.costUsd.toFixed(5)}</td>
         <td class="preview">${escapeHtml(firstUser.slice(0, 90))}</td>
@@ -141,13 +195,19 @@ function escapeHtml(str: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeMarkdownCell(str: string): string {
+  return str.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
 }
 
 function toHexId(input: string, length: number): string {
-  let hex = '';
-  for (let i = 0; i < input.length; i++) {
-    hex += input.charCodeAt(i).toString(16).padStart(2, '0');
-  }
-  return hex.slice(0, length).padEnd(length, '0');
+  const hash = createHash('sha256')
+    .update(input || 'glassbox')
+    .digest('hex');
+  const id = hash.slice(0, length);
+  // OTLP spec forbids all-zero trace/span IDs
+  return /^0+$/.test(id) ? `${'1'.padEnd(length, '0')}` : id;
 }

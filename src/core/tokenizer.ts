@@ -4,23 +4,45 @@ import type {
   DiagnosticWarning,
   NormalizedMessage,
   Provider,
+  ToolCall,
   ToolDefinition,
 } from './types.js';
 
+const CJK_CHAR_RE = /[\u3000-\u9fff\uac00-\ud7af\uf900-\ufaff]/g;
+
 /**
  * Fast deterministic BPE-like token estimator.
- * Averages ~3.7 chars per token for mixed English prose and JSON/code payloads.
+ * Handles English prose (~3.7 chars/token), CJK scripts (~1.4 tokens/char),
+ * and minified JSON/code payloads without severe undercounting.
  */
 export function estimateTokens(text: string | undefined | null): number {
   if (!text) return 0;
   const trimmed = text.trim();
   if (!trimmed) return 0;
 
-  // Approximate tokens using word boundaries + punctuation density
-  const words = trimmed.split(/\s+/).length;
-  const charEstimate = Math.ceil(trimmed.length / 3.7);
-  const wordEstimate = Math.ceil(words * 1.32);
-  return Math.max(1, Math.round((charEstimate + wordEstimate) / 2));
+  const cjkMatches = trimmed.match(CJK_CHAR_RE);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  const nonCjkLen = trimmed.length - cjkCount;
+
+  // Approximate non-CJK tokens using word boundaries + dense/minified code-JSON detection
+  let nonCjkTokens = 0;
+  if (nonCjkLen > 0) {
+    const nonCjkText = cjkCount > 0 ? trimmed.replace(CJK_CHAR_RE, ' ') : trimmed;
+    const words = nonCjkText.trim() ? nonCjkText.trim().split(/\s+/).length : 0;
+    const whitespaceRatio = words > 1 ? (words - 1) / nonCjkLen : 0;
+    const charEstimate = Math.ceil(nonCjkLen / 3.7);
+
+    // Minified JSON, long URLs, or dense code have very little whitespace — char estimate is far closer to BPE
+    if (nonCjkLen >= 40 && whitespaceRatio < 0.05) {
+      nonCjkTokens = Math.ceil(nonCjkLen / 3.4);
+    } else {
+      const wordEstimate = Math.ceil(words * 1.32);
+      nonCjkTokens = Math.round((charEstimate + wordEstimate) / 2);
+    }
+  }
+
+  const cjkTokens = Math.ceil(cjkCount * 1.4);
+  return Math.max(1, nonCjkTokens + cjkTokens);
 }
 
 export function estimateJsonTokens(value: unknown): number {
@@ -30,6 +52,26 @@ export function estimateJsonTokens(value: unknown): number {
     return estimateTokens(JSON.stringify(value));
   } catch {
     return 0;
+  }
+}
+
+function canonicalizeForLoop(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeForLoop);
+  if (value !== null && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+      sorted[k] = canonicalizeForLoop((value as Record<string, unknown>)[k]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function normalizeToolArgsSignature(rawArgs: string): string {
+  try {
+    return JSON.stringify(canonicalizeForLoop(JSON.parse(rawArgs)));
+  } catch {
+    return rawArgs.replace(/\s+/g, '');
   }
 }
 
@@ -48,6 +90,7 @@ export function analyzeContext(params: {
   costUsd?: number;
   outputText?: string;
   outputToolCallsCount?: number;
+  outputToolCalls?: ToolCall[];
   redactionCount?: number;
 }): ContextAnalysisResult {
   const {
@@ -60,8 +103,11 @@ export function analyzeContext(params: {
     costUsd = 0,
     outputText,
     outputToolCallsCount = 0,
+    outputToolCalls = [],
     redactionCount = 0,
   } = params;
+
+  const effectiveToolCallsCount = Math.max(outputToolCallsCount, outputToolCalls.length);
 
   let systemTokens = estimateTokens(systemPrompt);
   const toolSchemaTokens = tools.length > 0 ? estimateJsonTokens(tools) : 0;
@@ -109,10 +155,26 @@ export function analyzeContext(params: {
     const scaledTools = Math.round(toolSchemaTokens * ratio);
     historyTokens = Math.round(historyTokens * ratio);
     toolOutputTokens = Math.round(toolOutputTokens * ratio);
-    currentUserTokens = Math.max(
-      0,
-      reportedInputTokens - systemTokens - scaledTools - historyTokens - toolOutputTokens,
-    );
+    if (lastUserIdx !== -1) {
+      currentUserTokens = Math.max(
+        0,
+        reportedInputTokens - systemTokens - scaledTools - historyTokens - toolOutputTokens,
+      );
+    } else {
+      currentUserTokens = 0;
+      const remainder =
+        reportedInputTokens - systemTokens - scaledTools - historyTokens - toolOutputTokens;
+      if (remainder > 0) {
+        if (toolOutputTokens >= historyTokens && toolOutputTokens >= systemTokens) {
+          toolOutputTokens += remainder;
+        } else if (historyTokens >= systemTokens) {
+          historyTokens += remainder;
+        } else {
+          systemTokens += remainder;
+        }
+      }
+    }
+
     const totalInputTokens = reportedInputTokens;
     const contextLimit = getContextLimit(model, provider);
     const utilizationPct =
@@ -131,7 +193,15 @@ export function analyzeContext(params: {
 
     return {
       breakdown,
-      warnings: detectWarnings(breakdown, messages, costUsd, outputText, outputToolCallsCount, redactionCount),
+      warnings: detectWarnings(
+        breakdown,
+        messages,
+        costUsd,
+        outputText,
+        effectiveToolCallsCount,
+        outputToolCalls,
+        redactionCount,
+      ),
     };
   }
 
@@ -153,7 +223,15 @@ export function analyzeContext(params: {
 
   return {
     breakdown,
-    warnings: detectWarnings(breakdown, messages, costUsd, outputText, outputToolCallsCount, redactionCount),
+    warnings: detectWarnings(
+      breakdown,
+      messages,
+      costUsd,
+      outputText,
+      effectiveToolCallsCount,
+      outputToolCalls,
+      redactionCount,
+    ),
   };
 }
 
@@ -163,6 +241,7 @@ function detectWarnings(
   costUsd: number,
   outputText?: string,
   outputToolCallsCount = 0,
+  outputToolCalls: ToolCall[] = [],
   redactionCount = 0,
 ): DiagnosticWarning[] {
   const warnings: DiagnosticWarning[] = [];
@@ -211,21 +290,28 @@ function detectWarnings(
     });
   }
 
-  // 4. Repeated Identical Tool Call Loop
+  // 4. Repeated Identical Tool Call Loop (across history + current turn outputToolCalls, canonical JSON args)
   const signatureCounts = new Map<string, { count: number; name: string }>();
+  const recordToolCall = (tc: ToolCall) => {
+    const normalizedArgs = normalizeToolArgsSignature(tc.arguments || '');
+    const sig = `${tc.name}::${normalizedArgs}`;
+    const existing = signatureCounts.get(sig);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      signatureCounts.set(sig, { count: 1, name: tc.name });
+    }
+  };
+
   for (const msg of messages) {
     if (msg.role === 'assistant' && msg.toolCalls) {
       for (const tc of msg.toolCalls) {
-        const normalizedArgs = tc.arguments.replace(/\s+/g, '');
-        const sig = `${tc.name}::${normalizedArgs}`;
-        const existing = signatureCounts.get(sig);
-        if (existing) {
-          existing.count += 1;
-        } else {
-          signatureCounts.set(sig, { count: 1, name: tc.name });
-        }
+        recordToolCall(tc);
       }
     }
+  }
+  for (const tc of outputToolCalls) {
+    recordToolCall(tc);
   }
 
   for (const entry of signatureCounts.values()) {

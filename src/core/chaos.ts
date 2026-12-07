@@ -15,6 +15,7 @@ export interface ChaosDecision {
   statusCode: number;
   errorBody: unknown;
   errorMessage: string;
+  retryAfterSec?: number;
 }
 
 export function evaluateChaos(
@@ -22,11 +23,21 @@ export function evaluateChaos(
   provider: Provider,
   randomFn: () => number = Math.random,
 ): ChaosDecision {
+  if (!config.enabled) {
+    return {
+      delayMs: 0,
+      injectError: false,
+      statusCode: 200,
+      errorBody: null,
+      errorMessage: '',
+    };
+  }
+
   const baseDelay = Math.max(0, config.latencyMs || 0);
   const jitter = Math.max(0, config.latencyJitterMs || 0);
   const delayMs = baseDelay + (jitter > 0 ? Math.floor(randomFn() * jitter) : 0);
 
-  if (!config.enabled || config.failureRate <= 0) {
+  if (config.failureRate <= 0) {
     return {
       delayMs,
       injectError: false,
@@ -51,6 +62,8 @@ export function evaluateChaos(
   const idx = Math.min(codes.length - 1, Math.floor(randomFn() * codes.length));
   const statusCode = codes[idx] ?? 429;
   const errorMessage = buildChaosMessage(statusCode);
+  const retryAfterSec =
+    statusCode === 429 ? 2 : statusCode === 503 || statusCode === 529 ? 5 : undefined;
 
   return {
     delayMs,
@@ -58,6 +71,7 @@ export function evaluateChaos(
     statusCode,
     errorBody: buildProviderErrorEnvelope(provider, statusCode, errorMessage),
     errorMessage,
+    retryAfterSec,
   };
 }
 
@@ -66,7 +80,8 @@ function buildChaosMessage(statusCode: number): string {
     case 429:
       return 'Glassbox Chaos Fault: Rate limit exceeded (429 Too Many Requests). Retry with exponential backoff.';
     case 503:
-      return 'Glassbox Chaos Fault: Upstream model overloaded (503 Service Unavailable).';
+    case 529:
+      return `Glassbox Chaos Fault: Upstream model overloaded (${statusCode} Service Unavailable).`;
     case 500:
     default:
       return `Glassbox Chaos Fault: Simulated upstream failure (HTTP ${statusCode}).`;
@@ -79,30 +94,55 @@ export function buildProviderErrorEnvelope(
   message: string,
 ): unknown {
   if (provider === 'anthropic') {
+    const errorType =
+      statusCode === 429
+        ? 'rate_limit_error'
+        : statusCode === 503 || statusCode === 529
+          ? 'overloaded_error'
+          : 'api_error';
     return {
       type: 'error',
       error: {
-        type: statusCode === 429 ? 'rate_limit_error' : 'overloaded_error',
+        type: errorType,
         message,
       },
     };
   }
 
   if (provider === 'gemini') {
+    const grpcStatus =
+      statusCode === 429
+        ? 'RESOURCE_EXHAUSTED'
+        : statusCode === 503
+          ? 'UNAVAILABLE'
+          : 'INTERNAL';
     return {
       error: {
         code: statusCode,
         message,
-        status: statusCode === 429 ? 'RESOURCE_EXHAUSTED' : 'UNAVAILABLE',
+        status: grpcStatus,
       },
     };
   }
 
+  const openAiType =
+    statusCode === 429
+      ? 'rate_limit_error'
+      : statusCode === 503
+        ? 'service_unavailable'
+        : 'server_error';
+  const openAiCode =
+    statusCode === 429
+      ? 'rate_limit_exceeded'
+      : statusCode === 503
+        ? 'service_unavailable'
+        : 'internal_error';
+
   return {
     error: {
       message,
-      type: statusCode === 429 ? 'rate_limit_exceeded' : 'server_error',
-      code: statusCode === 429 ? 'rate_limit_exceeded' : 'internal_error',
+      type: openAiType,
+      code: openAiCode,
     },
   };
 }

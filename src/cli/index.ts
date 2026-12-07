@@ -2,10 +2,16 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { evaluateSuiteAgainstTraces, formatEvalMarkdown } from '../core/evaluator.js';
+import { fileURLToPath } from 'node:url';
+import {
+  evaluateSuiteAgainstTraces,
+  evaluateSuiteWithJudge,
+  formatEvalMarkdown,
+} from '../core/evaluator.js';
 import {
   exportTracesToHtml,
   exportTracesToJsonl,
+  exportTracesToMarkdown,
   exportTracesToOtlp,
 } from '../core/exporter.js';
 import { createDemoSeedData } from '../core/seed.js';
@@ -26,6 +32,13 @@ const C = {
   red: '\x1b[31m',
   magenta: '\x1b[35m',
 };
+
+const VALID_PROXY_MODES = new Set<ProxyMode>(['passthrough', 'record', 'replay', 'chaos']);
+const VALID_EVAL_FORMATS = new Set(['table', 'json', 'markdown', 'md']);
+const VALID_EXPORT_FORMATS = new Set(['jsonl', 'otlp', 'html', 'markdown', 'md']);
+
+// Explicit boolean flags so they never greedily swallow the following positional command/arg
+const BOOLEAN_FLAGS = new Set(['help', 'version', 'json', 'demo', 'live']);
 
 interface ParsedArgs {
   command: string;
@@ -51,23 +64,35 @@ function parseArgs(argv: string[]): ParsedArgs {
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq !== -1) {
-        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+        const key = arg.slice(2, eq);
+        const val = arg.slice(eq + 1);
+        flags[key] = BOOLEAN_FLAGS.has(key) ? val !== 'false' && val !== '0' : val;
       } else {
         const key = arg.slice(2);
-        const next = ownArgs[i + 1];
-        if (next && !next.startsWith('-')) {
-          flags[key] = next;
-          i++;
-        } else {
+        if (BOOLEAN_FLAGS.has(key)) {
           flags[key] = true;
+        } else {
+          const next = ownArgs[i + 1];
+          if (next !== undefined && !next.startsWith('-')) {
+            flags[key] = next;
+            i++;
+          } else {
+            flags[key] = true;
+          }
         }
       }
     } else if (arg === '-h') {
       flags.help = true;
     } else if (arg === '-v') {
       flags.version = true;
-    } else if (arg === '-p' && ownArgs[i + 1]) {
-      flags.port = ownArgs[++i]!;
+    } else if (arg === '-p') {
+      const next = ownArgs[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        flags.port = next;
+        i++;
+      } else {
+        flags.port = '';
+      }
     } else {
       positionals.push(arg);
     }
@@ -79,6 +104,50 @@ function parseArgs(argv: string[]): ParsedArgs {
     passthrough,
     flags,
   };
+}
+
+function parsePort(flagVal: string | boolean | undefined, fallback = 4318): number {
+  if (flagVal === undefined) return fallback;
+  if (typeof flagVal === 'boolean' || !flagVal.trim()) {
+    console.error(`${C.red}Invalid --port value.${C.reset} Expected an integer between 0 and 65535.`);
+    process.exit(1);
+  }
+  const n = Number(flagVal);
+  if (!Number.isInteger(n) || n < 0 || n > 65535) {
+    console.error(
+      `${C.red}Invalid --port "${flagVal}".${C.reset} Expected an integer between 0 and 65535.`,
+    );
+    process.exit(1);
+  }
+  return n;
+}
+
+function parseMode(flagVal: string | boolean | undefined): ProxyMode | undefined {
+  if (flagVal === undefined) return undefined;
+  const str = typeof flagVal === 'string' ? flagVal.trim().toLowerCase() : '';
+  if (!VALID_PROXY_MODES.has(str as ProxyMode)) {
+    console.error(
+      `${C.red}Invalid --mode "${String(flagVal)}".${C.reset} Expected one of: passthrough | record | replay | chaos`,
+    );
+    process.exit(1);
+  }
+  return str as ProxyMode;
+}
+
+function parseFormat(
+  flagVal: string | boolean | undefined,
+  allowed: Set<string>,
+  fallback: string,
+): string {
+  if (flagVal === undefined) return fallback;
+  const str = typeof flagVal === 'string' ? flagVal.trim().toLowerCase() : '';
+  if (!allowed.has(str)) {
+    console.error(
+      `${C.red}Invalid --format "${String(flagVal)}".${C.reset} Expected one of: ${Array.from(allowed).join(' | ')}`,
+    );
+    process.exit(1);
+  }
+  return str;
 }
 
 function defaultDbPath(): string {
@@ -112,7 +181,7 @@ function printHelp(): void {
 ${C.cyan}${C.bold}glassbox${C.reset} v${GLASSBOX_VERSION} — Local-First AI Agent & LLM Reverse Proxy, Breakpoint Debugger & Eval Studio
 
 ${C.bold}USAGE:${C.reset}
-  glassbox <command> [options]
+  glassbox <command> [options]        ${C.dim}(or: npx glassbox-dev <command>)${C.reset}
 
 ${C.bold}COMMANDS:${C.reset}
   ${C.cyan}start${C.reset}                       Start the reverse proxy, OTLP receiver & Web Studio UI
@@ -120,9 +189,9 @@ ${C.bold}COMMANDS:${C.reset}
   ${C.cyan}wrap -- <cmd...>${C.reset}            Zero-config wrapper: injects proxy + OTel env vars & runs command
   ${C.cyan}mcp-wrap -- <mcp-cmd...>${C.reset}    Transparent stdio JSON-RPC 2.0 MCP interceptor & tracer
   ${C.cyan}stats${C.reset}                       Print summary cost, token, and latency metrics from SQLite
-  ${C.cyan}eval <suite.json>${C.reset}           Run deterministic & rubric CI evals against recorded traces
-  ${C.cyan}export${C.reset}                      Export traces as JSONL, OpenTelemetry OTLP JSON, or HTML report
-  ${C.cyan}doctor${C.reset}                      Inspect runtime, SQLite FTS5, API keys, and port availability
+  ${C.cyan}eval <suite.json>${C.reset}           Run deterministic & LLM-judge CI evals against recorded traces
+  ${C.cyan}export${C.reset}                      Export traces as JSONL, OTLP JSON, HTML, or Markdown report
+  ${C.cyan}doctor${C.reset}                      Inspect runtime, SQLite FTS5, Studio assets, keys & port
 
 ${C.bold}OPTIONS:${C.reset}
   --port, -p <port>           Port to bind (default: 4318)
@@ -132,8 +201,11 @@ ${C.bold}OPTIONS:${C.reset}
   --auth-token <secret>       Protect /api/* routes with Bearer token (or GLASSBOX_AUTH_TOKEN)
   --url <http://...>          Target Glassbox URL for mcp-wrap (default: http://127.0.0.1:4318)
   --agent <name>              Agent name tag for wrap / mcp-wrap
-  --session <id>              Session ID override for wrap / mcp-wrap
-  --format <fmt>              Output format (eval: table|json|markdown; export: jsonl|otlp|html)
+  --session <id>              Session ID override (wrap / mcp-wrap) or filter (stats / eval / export)
+  --format <fmt>              Output format (eval: table|json|markdown; export: jsonl|otlp|html|markdown)
+  --live                      Enable live LLM-as-a-Judge calls for llm_judge eval assertions
+  --judge-model <model>       Override LLM judge model for eval --live
+  --limit <n>                 Max traces to export (default: 2000)
   --out <file>                Write export output to file instead of stdout
   --json                      Emit JSON output (for stats)
   --help, -h                  Show this help message
@@ -141,7 +213,7 @@ ${C.bold}OPTIONS:${C.reset}
 }
 
 async function cmdStart(flags: Record<string, string | boolean>, isDemo = false): Promise<void> {
-  const port = flags.port ? Number(flags.port) : 4318;
+  const port = parsePort(flags.port, 4318);
   const host = typeof flags.host === 'string' ? flags.host : '127.0.0.1';
   const dbPath =
     typeof flags.db === 'string'
@@ -149,10 +221,7 @@ async function cmdStart(flags: Record<string, string | boolean>, isDemo = false)
       : isDemo
         ? path.resolve(process.cwd(), '.glassbox', 'demo.db')
         : defaultDbPath();
-  const mode =
-    typeof flags.mode === 'string'
-      ? (flags.mode as ProxyMode)
-      : undefined;
+  const mode = parseMode(flags.mode);
   const authToken =
     typeof flags['auth-token'] === 'string' ? flags['auth-token'] : undefined;
 
@@ -178,9 +247,16 @@ async function cmdStart(flags: Record<string, string | boolean>, isDemo = false)
     instance.store.fts5Enabled,
   );
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`\n${C.dim}Shutting down Glassbox...${C.reset}`);
-    await instance.close();
+    try {
+      await instance.close();
+    } catch {
+      // ignore shutdown errors
+    }
     process.exit(0);
   };
   process.on('SIGINT', shutdown);
@@ -202,6 +278,35 @@ function cmdStats(flags: Record<string, string | boolean>): void {
   }
 
   const store = new GlassboxStore(dbPath);
+  const sessionFilter = typeof flags.session === 'string' ? flags.session : undefined;
+
+  if (sessionFilter) {
+    const wf = store.getSessionWaterfall(sessionFilter);
+    store.close();
+    if (!wf) {
+      console.error(`${C.red}Session not found:${C.reset} ${sessionFilter}`);
+      process.exit(1);
+    }
+    if (flags.json) {
+      console.log(JSON.stringify(wf, null, 2));
+      return;
+    }
+    const s = wf.session;
+    console.log(`\n${C.cyan}${C.bold}Glassbox Session Summary${C.reset} ${C.dim}(${s.sessionId})${C.reset}`);
+    console.log(`${C.dim}────────────────────────────────────────────────────${C.reset}`);
+    console.log(`  Traces:       ${C.bold}${s.traceCount}${C.reset} (${s.errorCount} errors, ${s.warningCount} warnings)`);
+    console.log(`  Total Cost:   ${C.green}$${s.totalCostUsd.toFixed(5)}${C.reset}`);
+    console.log(`  Tokens:       ${s.totalTokens.toLocaleString()} (peak context ${s.peakContextPct}%)`);
+    console.log(`  Models:       ${s.models.join(', ')}`);
+    if (wf.cacheHealth) {
+      console.log(
+        `  Cache Health: ${wf.cacheHealth.brokenCount} break(s) across ${wf.cacheHealth.totalChecked} checked turn(s) (~$${wf.cacheHealth.totalWastedUsd.toFixed(5)} wasted)`,
+      );
+    }
+    console.log('');
+    return;
+  }
+
   const analytics = store.getAnalytics();
   store.close();
 
@@ -230,12 +335,17 @@ function cmdStats(flags: Record<string, string | boolean>): void {
   console.log('');
 }
 
-function cmdEval(positionals: string[], flags: Record<string, string | boolean>): void {
+async function cmdEval(
+  positionals: string[],
+  flags: Record<string, string | boolean>,
+): Promise<void> {
   const suiteFile = positionals[0];
   if (!suiteFile) {
     console.error(`${C.red}Missing eval suite path.${C.reset} Usage: glassbox eval <suite.json>`);
     process.exit(1);
   }
+
+  const format = parseFormat(flags.format, VALID_EVAL_FORMATS, 'table');
 
   const resolvedSuite = path.resolve(suiteFile);
   if (!fs.existsSync(resolvedSuite)) {
@@ -243,33 +353,70 @@ function cmdEval(positionals: string[], flags: Record<string, string | boolean>)
     process.exit(1);
   }
 
-  const rawSuite = JSON.parse(fs.readFileSync(resolvedSuite, 'utf8')) as EvalSuite;
+  let rawSuite: EvalSuite;
+  try {
+    rawSuite = JSON.parse(fs.readFileSync(resolvedSuite, 'utf8')) as EvalSuite;
+  } catch (err) {
+    console.error(
+      `${C.red}Failed to parse eval suite JSON (${resolvedSuite}):${C.reset} ${(err as Error).message}`,
+    );
+    process.exit(1);
+  }
+  if (!rawSuite || !Array.isArray(rawSuite.cases)) {
+    console.error(`${C.red}Invalid eval suite:${C.reset} expected a JSON object with a "cases" array.`);
+    process.exit(1);
+  }
+
+  const explicitDb = typeof flags.db === 'string' ? path.resolve(flags.db) : null;
+  if (explicitDb && !fs.existsSync(explicitDb)) {
+    console.error(`${C.red}Specified database not found:${C.reset} ${explicitDb}`);
+    process.exit(1);
+  }
+
+  const useDemoFlag = flags.demo === true;
   const dbPath =
-    typeof flags.db === 'string'
-      ? path.resolve(flags.db)
-      : fs.existsSync(defaultDbPath())
-        ? defaultDbPath()
-        : path.resolve(process.cwd(), '.glassbox', 'demo.db');
+    explicitDb ??
+    (fs.existsSync(defaultDbPath())
+      ? defaultDbPath()
+      : path.resolve(process.cwd(), '.glassbox', 'demo.db'));
 
   let store: GlassboxStore;
   let traces;
-  if (fs.existsSync(dbPath)) {
+  const usingRealDb = !useDemoFlag && fs.existsSync(dbPath);
+  if (usingRealDb) {
     store = new GlassboxStore(dbPath);
-    traces = store.getAllTraces(500);
+    traces = store.getAllTraces(2000);
   } else {
+    if (!useDemoFlag) {
+      console.error(
+        `${C.dim}[glassbox eval] No local DB found at ${dbPath}; evaluating against built-in demo traces (pass --db <path> to require a specific DB).${C.reset}`,
+      );
+    }
     store = new GlassboxStore(':memory:');
     const demo = createDemoSeedData();
     store.seedDemoData(demo);
     traces = demo.traces;
   }
 
-  const run = evaluateSuiteAgainstTraces(rawSuite, traces);
-  if (fs.existsSync(dbPath)) {
+  const sessionFilter = typeof flags.session === 'string' ? flags.session : undefined;
+  if (sessionFilter) {
+    traces = traces.filter((t) => t.sessionId === sessionFilter);
+  }
+
+  const useLiveJudge = flags.live === true || typeof flags['judge-model'] === 'string';
+  const run = useLiveJudge
+    ? await evaluateSuiteWithJudge(rawSuite, traces, {
+        judge: {
+          model: typeof flags['judge-model'] === 'string' ? flags['judge-model'] : undefined,
+        },
+      })
+    : evaluateSuiteAgainstTraces(rawSuite, traces);
+
+  if (usingRealDb) {
     store.insertEvalRun(run);
   }
   store.close();
 
-  const format = typeof flags.format === 'string' ? flags.format.toLowerCase() : 'table';
   if (format === 'json') {
     console.log(JSON.stringify(run, null, 2));
   } else if (format === 'markdown' || format === 'md') {
@@ -294,7 +441,7 @@ function cmdEval(positionals: string[], flags: Record<string, string | boolean>)
 }
 
 function cmdExport(flags: Record<string, string | boolean>): void {
-  const format = typeof flags.format === 'string' ? flags.format.toLowerCase() : 'jsonl';
+  const format = parseFormat(flags.format, VALID_EXPORT_FORMATS, 'jsonl');
   const dbPath =
     typeof flags.db === 'string'
       ? path.resolve(flags.db)
@@ -307,16 +454,26 @@ function cmdExport(flags: Record<string, string | boolean>): void {
     process.exit(1);
   }
 
+  const limitRaw = typeof flags.limit === 'string' ? Number(flags.limit) : 2000;
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(50_000, Math.round(limitRaw)) : 2000;
+
   const store = new GlassboxStore(dbPath);
-  const traces = store.getAllTraces(2000);
+  let traces = store.getAllTraces(limit);
   store.close();
+
+  const sessionFilter = typeof flags.session === 'string' ? flags.session : undefined;
+  if (sessionFilter) {
+    traces = traces.filter((t) => t.sessionId === sessionFilter);
+  }
 
   const content =
     format === 'otlp'
       ? exportTracesToOtlp(traces)
       : format === 'html'
         ? exportTracesToHtml(traces)
-        : exportTracesToJsonl(traces);
+        : format === 'markdown' || format === 'md'
+          ? exportTracesToMarkdown(traces)
+          : exportTracesToJsonl(traces);
 
   if (typeof flags.out === 'string') {
     const outPath = path.resolve(flags.out);
@@ -328,22 +485,46 @@ function cmdExport(flags: Record<string, string | boolean>): void {
   }
 }
 
-async function isPortFree(port: number): Promise<boolean> {
+async function isPortFree(port: number, host = '127.0.0.1'): Promise<boolean> {
   return new Promise((resolve) => {
     const srv = net.createServer();
     srv.once('error', () => resolve(false));
-    srv.listen(port, '127.0.0.1', () => {
+    srv.listen(port, host, () => {
       srv.close(() => resolve(true));
     });
   });
 }
 
+function checkNodeVersionOk(versionStr: string): { ok: boolean; recommended: boolean } {
+  const m = versionStr.replace(/^v/, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return { ok: true, recommended: true };
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const ok = major > 22 || (major === 22 && minor >= 5);
+  const recommended = major > 22 || (major === 22 && minor >= 13);
+  return { ok, recommended };
+}
+
+function findWebDistIndex(): string | null {
+  const cliDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(cliDir, '../web/index.html'),
+    path.resolve(cliDir, '../../dist/web/index.html'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
 async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void> {
-  const port = flags.port ? Number(flags.port) : 4318;
+  const port = parsePort(flags.port, 4318);
+  const host = typeof flags.host === 'string' ? flags.host : '127.0.0.1';
   const isBun = typeof (globalThis as Record<string, unknown>).Bun !== 'undefined';
   const runtime = isBun
     ? `Bun ${(globalThis as { Bun?: { version?: string } }).Bun?.version ?? ''}`
     : `Node ${process.version}`;
+  const nodeCheck = isBun ? { ok: true, recommended: true } : checkNodeVersionOk(process.version);
 
   let sqliteOk = false;
   let fts5Ok = false;
@@ -356,17 +537,28 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
     sqliteOk = false;
   }
 
-  const portFree = await isPortFree(port);
+  const portFree = await isPortFree(port, host);
+  const webDistIndex = findWebDistIndex();
+  const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
 
   console.log(`\n${C.cyan}${C.bold}Glassbox v${GLASSBOX_VERSION} Environment Doctor${C.reset}`);
   console.log(`${C.dim}────────────────────────────────────────${C.reset}`);
-  console.log(`  Runtime:         ${C.green}✓${C.reset} ${runtime}`);
+  console.log(
+    `  Runtime:         ${
+      !nodeCheck.ok
+        ? `${C.red}✗${C.reset} ${runtime} (requires Node >= 22.5.0 for node:sqlite)`
+        : nodeCheck.recommended
+          ? `${C.green}✓${C.reset} ${runtime}`
+          : `${C.yellow}!${C.reset} ${runtime} (Node >= 22.13.0 recommended)`
+    }`,
+  );
   console.log(`  SQLite Engine:   ${sqliteOk ? `${C.green}✓${C.reset} Native zero-addon driver ready` : `${C.red}✗${C.reset} Failed`}`);
   console.log(`  SQLite FTS5:     ${fts5Ok ? `${C.green}✓${C.reset} Full-text search index supported` : `${C.yellow}!${C.reset} Fallback LIKE mode`}`);
-  console.log(`  Port ${port}:       ${portFree ? `${C.green}✓${C.reset} Available` : `${C.yellow}!${C.reset} In use`}`);
+  console.log(`  Studio UI Build: ${webDistIndex ? `${C.green}✓${C.reset} ${path.dirname(webDistIndex)}` : `${C.yellow}!${C.reset} dist/web missing (run npm run build:web)`}`);
+  console.log(`  Port ${host}:${port}: ${portFree ? `${C.green}✓${C.reset} Available` : `${C.yellow}!${C.reset} In use`}`);
   console.log(`  OPENAI_API_KEY:  ${process.env.OPENAI_API_KEY ? `${C.green}✓${C.reset} Set` : `${C.dim}- Not set (passthrough uses client key)${C.reset}`}`);
   console.log(`  ANTHROPIC_KEY:   ${process.env.ANTHROPIC_API_KEY ? `${C.green}✓${C.reset} Set` : `${C.dim}- Not set (passthrough uses client key)${C.reset}`}`);
-  console.log(`  GEMINI_API_KEY:  ${process.env.GEMINI_API_KEY ? `${C.green}✓${C.reset} Set` : `${C.dim}- Not set (passthrough uses client key)${C.reset}`}`);
+  console.log(`  GEMINI/GOOGLE:   ${hasGeminiKey ? `${C.green}✓${C.reset} Set` : `${C.dim}- Not set (passthrough uses client key)${C.reset}`}`);
   console.log('');
 }
 
@@ -392,10 +584,10 @@ async function main(): Promise<void> {
     case 'wrap': {
       const targetCmd = passthrough.length > 0 ? passthrough : positionals;
       const code = await runWrapCommand({
-        port: flags.port ? Number(flags.port) : 4318,
+        port: parsePort(flags.port, 4318),
         host: typeof flags.host === 'string' ? flags.host : '127.0.0.1',
         dbPath: typeof flags.db === 'string' ? path.resolve(flags.db) : defaultDbPath(),
-        mode: typeof flags.mode === 'string' ? (flags.mode as ProxyMode) : undefined,
+        mode: parseMode(flags.mode),
         agentName: typeof flags.agent === 'string' ? flags.agent : undefined,
         sessionId: typeof flags.session === 'string' ? flags.session : undefined,
         authToken:
@@ -413,7 +605,7 @@ async function main(): Promise<void> {
         glassboxUrl:
           typeof flags.url === 'string'
             ? flags.url
-            : `http://127.0.0.1:${flags.port ? Number(flags.port) : 4318}`,
+            : `http://127.0.0.1:${parsePort(flags.port, 4318)}`,
         sessionId: typeof flags.session === 'string' ? flags.session : undefined,
         agentName: typeof flags.agent === 'string' ? flags.agent : undefined,
         authToken:
@@ -431,7 +623,7 @@ async function main(): Promise<void> {
       cmdStats(flags);
       break;
     case 'eval':
-      cmdEval(positionals, flags);
+      await cmdEval(positionals, flags);
       break;
     case 'export':
       cmdExport(flags);
