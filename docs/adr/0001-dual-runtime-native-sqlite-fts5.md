@@ -44,7 +44,7 @@ We built a minimal runtime bridge in `src/db/sqlite-adapter.ts` that exposes a u
 ## Consequences
 
 ### Positive
-- **Zero runtime npm dependencies and zero C++ build steps** across Windows, macOS, and Linux (`npm pack` tarball is ~275 KB across 75 files with 0 `.map` files, including the prebuilt React 19 Studio UI).
+- **Zero runtime npm dependencies and zero C++ build steps** across Windows, macOS, and Linux (`npm pack` tarball is ~292 KB across 77 files with 0 `.map` files, including the prebuilt React 19 Studio UI).
 - Identical compiled ESM (`dist/`) runs unchanged and is tested under both Node.js `>= 22.13.0` (`node:sqlite`) and Bun `>= 1.1.0` (`bun:sqlite`).
 - Sub-millisecond full-text trace search and projected listing queries across thousands of agent turns with zero external indexer.
 
