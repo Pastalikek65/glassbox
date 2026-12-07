@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import zlib from 'node:zlib';
 import {
   analyzePromptCacheBreak,
   buildCacheBreakWarning,
@@ -21,12 +22,14 @@ import { redactJson } from '../core/redactor.js';
 import {
   inferProviderFromModelName,
   isRetryableHttpStatus,
+  isSameProtocolProvider,
   resolveModelRoute,
+  rewriteGeminiEndpointModel,
   rewriteRequestBodyModel,
 } from '../core/routing.js';
 import {
   collectConfiguredUpstreamHosts,
-  validateProxyTargetUrl,
+  validateProxyTargetUrlWithDns,
 } from '../core/security.js';
 import { analyzeContext, estimateTokens } from '../core/tokenizer.js';
 import type {
@@ -38,15 +41,22 @@ import type {
   TraceStatus,
 } from '../core/types.js';
 import type { GlassboxStore } from '../db/store.js';
-import type { BreakpointManager } from './breakpoints.js';
+import { BreakpointQueueFullError, type BreakpointManager } from './breakpoints.js';
 import type { TraceEventBus } from './events.js';
 
 let retentionInsertCounter = 0;
 
+export interface ProxyRequestOptions {
+  defaultSessionId?: string;
+  defaultAgentName?: string;
+}
+
 export class PayloadTooLargeError extends Error {
   public readonly statusCode = 413;
   constructor(maxBytes: number) {
-    super(`Request payload exceeded maximum allowed size of ${Math.round(maxBytes / (1024 * 1024) * 10) / 10} MB.`);
+    super(
+      `Request payload exceeded maximum allowed size of ${Math.round((maxBytes / (1024 * 1024)) * 10) / 10} MB.`,
+    );
     this.name = 'PayloadTooLargeError';
   }
 }
@@ -72,31 +82,84 @@ export function readRawBody(
     let totalBytes = 0;
     let settled = false;
 
-    req.on('data', (chunk: Buffer | string) => {
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('close', onClose);
+    };
+
+    const onData = (chunk: Buffer | string) => {
       if (settled) return;
       const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
       totalBytes += buf.length;
       if (maxBytes > 0 && totalBytes > maxBytes) {
         settled = true;
+        cleanup();
         req.pause();
         reject(new PayloadTooLargeError(maxBytes));
         return;
       }
       chunks.push(buf);
-    });
-    req.on('end', () => {
+    };
+
+    const onEnd = () => {
       if (!settled) {
         settled = true;
+        cleanup();
         resolve(Buffer.concat(chunks));
       }
-    });
-    req.on('error', (err) => {
+    };
+
+    const onError = (err: Error) => {
       if (!settled) {
         settled = true;
+        cleanup();
         reject(err);
       }
-    });
+    };
+
+    const onClose = () => {
+      if (!settled && !req.complete) {
+        settled = true;
+        cleanup();
+        reject(new Error('Client disconnected before request body completed.'));
+      }
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('close', onClose);
   });
+}
+
+function decompressRequestBody(
+  buf: Buffer,
+  contentEncoding: string | undefined,
+  maxBytes: number,
+): Buffer {
+  if (!contentEncoding || buf.length === 0) return buf;
+  const enc = contentEncoding.toLowerCase().trim();
+  const limit = maxBytes > 0 ? maxBytes : 10 * 1024 * 1024;
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') {
+      return zlib.gunzipSync(buf, { maxOutputLength: limit });
+    }
+    if (enc === 'deflate') {
+      return zlib.inflateSync(buf, { maxOutputLength: limit });
+    }
+    if (enc === 'br') {
+      return zlib.brotliDecompressSync(buf, { maxOutputLength: limit });
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ERR_BUFFER_TOO_LARGE' || err instanceof RangeError) {
+      throw new PayloadTooLargeError(limit);
+    }
+    // Malformed compressed payload: let upstream report the decoding error
+  }
+  return buf;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -156,6 +219,7 @@ function resolveUpstreamTarget(
 function buildForwardHeaders(
   incoming: Record<string, string>,
   targetUrl: string,
+  stripContentEncoding = false,
 ): Record<string, string> {
   const hopByHop = new Set([
     'host',
@@ -164,6 +228,12 @@ function buildForwardHeaders(
     'transfer-encoding',
     'keep-alive',
     'accept-encoding',
+    'te',
+    'trailer',
+    'upgrade',
+    'proxy-connection',
+    'proxy-authenticate',
+    'proxy-authorization',
     'x-glassbox-session',
     'x-glassbox-agent',
     'x-glassbox-parent-id',
@@ -174,7 +244,9 @@ function buildForwardHeaders(
 
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(incoming)) {
-    if (hopByHop.has(k.toLowerCase())) continue;
+    const lower = k.toLowerCase();
+    if (hopByHop.has(lower)) continue;
+    if (stripContentEncoding && lower === 'content-encoding') continue;
     out[k] = v;
   }
 
@@ -186,9 +258,9 @@ function buildForwardHeaders(
   return out;
 }
 
-function extractSseIncrementalText(rawChunk: string): string {
+function extractSseIncrementalText(completeLines: string[]): string {
   let out = '';
-  for (const line of rawChunk.split(/\r?\n/)) {
+  for (const line of completeLines) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:')) continue;
     const payload = trimmed.slice(5).trim();
@@ -201,25 +273,60 @@ function extractSseIncrementalText(rawChunk: string): string {
         out += choices[0].delta.content;
         continue;
       }
-      // Anthropic content_block_delta
-      const delta = obj.delta as { text?: string; thinking?: string } | undefined;
-      if (delta?.text) {
-        out += delta.text;
+      // OpenAI Responses API output_text delta
+      if (obj.type === 'response.output_text.delta' && typeof obj.delta === 'string') {
+        out += obj.delta;
         continue;
       }
-      // Gemini candidates
+      // Anthropic content_block_delta
+      if (obj.delta && typeof obj.delta === 'object') {
+        const delta = obj.delta as { text?: string };
+        if (typeof delta.text === 'string' && delta.text) {
+          out += delta.text;
+          continue;
+        }
+      }
+      // Gemini candidates (exclude internal thought parts from live outputText)
       const candidates = obj.candidates as
-        | Array<{ content?: { parts?: Array<{ text?: string }> } }>
+        | Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
         | undefined;
-      const gText = candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('');
+      const gText = candidates?.[0]?.content?.parts
+        ?.filter((p) => p.thought !== true && typeof p.text === 'string')
+        .map((p) => p.text || '')
+        .join('');
       if (gText) {
         out += gText;
       }
     } catch {
-      // ignore partial SSE JSON frames
+      // ignore non-JSON SSE data lines
     }
   }
   return out;
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const secs = Number(headerVal.trim());
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(10_000, Math.round(secs * 1000));
+  }
+  const dateMs = Date.parse(headerVal);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, Math.min(10_000, dateMs - Date.now()));
+  }
+  return null;
+}
+
+function isTextContentType(contentType: string): boolean {
+  const lower = contentType.toLowerCase();
+  return (
+    lower.includes('json') ||
+    lower.startsWith('text/') ||
+    lower.includes('xml') ||
+    lower.includes('javascript') ||
+    lower.includes('x-ndjson') ||
+    lower.includes('event-stream')
+  );
 }
 
 export async function handleProxyRequest(
@@ -229,6 +336,7 @@ export async function handleProxyRequest(
   store: GlassboxStore,
   bus: TraceEventBus,
   breakpoints?: BreakpointManager,
+  options?: ProxyRequestOptions,
 ): Promise<void> {
   const startedMs = Date.now();
   const startedAt = new Date(startedMs).toISOString();
@@ -237,8 +345,14 @@ export async function handleProxyRequest(
   const settings = store.getSettings();
 
   let rawBodyBuf: Buffer;
+  let decodedBodyBuf: Buffer;
   try {
     rawBodyBuf = await readRawBody(req, settings.security.maxBodyBytes);
+    decodedBodyBuf = decompressRequestBody(
+      rawBodyBuf,
+      headers['content-encoding'],
+      settings.security.maxBodyBytes,
+    );
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
       res.writeHead(413, { 'content-type': 'application/json' });
@@ -252,7 +366,7 @@ export async function handleProxyRequest(
     throw err;
   }
 
-  const rawBodyText = rawBodyBuf.toString('utf8');
+  const rawBodyText = decodedBodyBuf.toString('utf8');
   let parsedBody: unknown = {};
   if (rawBodyText.trim()) {
     try {
@@ -269,7 +383,7 @@ export async function handleProxyRequest(
       ? String((parsedBody as Record<string, unknown>).model)
       : undefined;
 
-  let provider = detectProvider(
+  const provider = detectProvider(
     urlObj.pathname,
     headers,
     modelHint,
@@ -277,10 +391,14 @@ export async function handleProxyRequest(
     parsedBody,
   );
 
-  let parsedReq = parseProviderRequest(provider, parsedBody, urlObj.pathname);
+  let activePathname = urlObj.pathname;
+  let parsedReq = parseProviderRequest(provider, parsedBody, activePathname);
   const sessionId =
-    headers['x-glassbox-session'] || `sess_${randomUUID().slice(0, 10)}`;
-  const agentName = headers['x-glassbox-agent'] || 'default-agent';
+    headers['x-glassbox-session'] ||
+    options?.defaultSessionId ||
+    `sess_${randomUUID().slice(0, 10)}`;
+  const agentName =
+    headers['x-glassbox-agent'] || options?.defaultAgentName || 'default-agent';
   const parentTraceId = headers['x-glassbox-parent-id'] || null;
   const tags = headers['x-glassbox-tags']
     ? headers['x-glassbox-tags']
@@ -290,22 +408,29 @@ export async function handleProxyRequest(
     : [];
 
   const traceId = `tr_${randomUUID().slice(0, 12)}`;
+  const isExplicitTarget =
+    urlObj.pathname.startsWith('/proxy/') || Boolean(headers['x-glassbox-upstream']);
+
   const { targetUrl: initialTargetUrl, cleanEndpoint } = resolveUpstreamTarget(
-    urlObj.pathname,
+    activePathname,
     urlObj.search,
     headers,
     provider,
     settings,
   );
 
-  // 0a. SSRF Protection Guard
-  const trustedHosts = collectConfiguredUpstreamHosts(
-    settings.upstreams as unknown as Record<string, string | undefined>,
-  );
-  const ssrfCheck = validateProxyTargetUrl(
+  // 0a. SSRF Protection Guard (with DNS resolution check; configured upstream origins
+  // are ONLY trusted on native provider routes — never on `/proxy/*` or `x-glassbox-upstream`)
+  const trustedOrigins = isExplicitTarget
+    ? undefined
+    : collectConfiguredUpstreamHosts(
+        settings.upstreams as unknown as Record<string, string | undefined>,
+      );
+
+  const ssrfCheck = await validateProxyTargetUrlWithDns(
     initialTargetUrl,
     settings.security.allowPrivateUpstreams,
-    trustedHosts,
+    trustedOrigins,
   );
   if (!ssrfCheck.allowed) {
     const durationMs = Math.max(1, Date.now() - startedMs);
@@ -409,7 +534,7 @@ export async function handleProxyRequest(
       settings,
     });
     store.insertTrace(trace);
-    bus.emit('trace', trace);
+    bus.emit('trace', store.toTraceSummary(trace));
 
     const blockAlert: GuardrailAlert = {
       id: `alt_${randomUUID().slice(0, 12)}`,
@@ -439,6 +564,8 @@ export async function handleProxyRequest(
     return;
   }
 
+  let bodyRewritten = false;
+
   // 0c. Interactive In-Flight Breakpoints
   if (breakpoints) {
     const matchedRule = breakpoints.matchRule(settings.breakpoints, {
@@ -448,21 +575,45 @@ export async function handleProxyRequest(
       tools: parsedReq.tools,
     });
     if (matchedRule) {
-      const { pending, wait } = breakpoints.pauseRequest({
-        traceId,
-        rule: matchedRule,
-        sessionId,
-        agentName,
-        provider,
-        model: parsedReq.model,
-        endpoint: cleanEndpoint,
-        method,
-        headers,
-        requestBody: parsedBody,
-        timeoutSec: settings.breakpoints.timeoutSec,
-      });
+      let pauseHandle: ReturnType<BreakpointManager['pauseRequest']>;
+      try {
+        pauseHandle = breakpoints.pauseRequest({
+          traceId,
+          rule: matchedRule,
+          sessionId,
+          agentName,
+          provider,
+          model: parsedReq.model,
+          endpoint: cleanEndpoint,
+          method,
+          headers,
+          requestBody: parsedBody,
+          timeoutSec: settings.breakpoints.timeoutSec,
+        });
+      } catch (err) {
+        if (err instanceof BreakpointQueueFullError) {
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: { message: err.message, type: 'breakpoint_queue_full' },
+            }),
+          );
+          return;
+        }
+        throw err;
+      }
+
+      const { pending, wait } = pauseHandle;
+      const onClientDrop = () => {
+        if (!res.writableEnded) {
+          breakpoints.abortIfPending(pending.id);
+        }
+      };
+      res.once('close', onClientDrop);
+
       bus.emit('breakpoint_paused', pending);
       const resolution = await wait;
+      res.off('close', onClientDrop);
       bus.emit('breakpoint_resolved', { id: pending.id, action: resolution.action });
 
       if (resolution.action === 'abort') {
@@ -503,12 +654,14 @@ export async function handleProxyRequest(
           settings,
         });
         persistTraceAndGuardrails(store, bus, trace, settings);
-        res.writeHead(statusCode, {
-          'content-type': 'application/json',
-          'x-glassbox-trace-id': trace.id,
-          'x-glassbox-breakpoint': 'aborted',
-        });
-        res.end(JSON.stringify(errBody));
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(statusCode, {
+            'content-type': 'application/json',
+            'x-glassbox-trace-id': trace.id,
+            'x-glassbox-breakpoint': 'aborted',
+          });
+          res.end(JSON.stringify(errBody));
+        }
         return;
       }
 
@@ -560,12 +713,14 @@ export async function handleProxyRequest(
           settings,
         });
         persistTraceAndGuardrails(store, bus, trace, settings);
-        res.writeHead(mockStatus, {
-          'content-type': 'application/json',
-          'x-glassbox-trace-id': trace.id,
-          'x-glassbox-breakpoint': 'mocked',
-        });
-        res.end(JSON.stringify(mockBody));
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(mockStatus, {
+            'content-type': 'application/json',
+            'x-glassbox-trace-id': trace.id,
+            'x-glassbox-breakpoint': 'mocked',
+          });
+          res.end(JSON.stringify(mockBody));
+        }
         return;
       }
 
@@ -573,7 +728,8 @@ export async function handleProxyRequest(
       if (resolution.modifiedBody !== undefined) {
         parsedBody = resolution.modifiedBody;
         rawBodyBuf = Buffer.from(JSON.stringify(parsedBody), 'utf8');
-        parsedReq = parseProviderRequest(provider, parsedBody, urlObj.pathname);
+        bodyRewritten = true;
+        parsedReq = parseProviderRequest(provider, parsedBody, activePathname);
         tags.push('breakpoint-edited');
       } else {
         tags.push('breakpoint-resumed');
@@ -582,7 +738,8 @@ export async function handleProxyRequest(
   }
 
   // 1. Check Chaos Injection when in chaos mode
-  if (settings.proxyMode === 'chaos' || settings.chaos.enabled) {
+  const chaosActive = settings.proxyMode === 'chaos' || settings.chaos.enabled;
+  if (chaosActive) {
     const chaosConfig =
       settings.proxyMode === 'chaos'
         ? { ...settings.chaos, enabled: true }
@@ -651,28 +808,46 @@ export async function handleProxyRequest(
 
   let activeBody = parsedBody;
   let activeBodyBuf = rawBodyBuf;
-  let activeModel = routeDecision.resolvedModel || parsedReq.model;
+  let activeModel = parsedReq.model;
+  let activeProvider: Provider = provider;
   if (
     routeDecision.reason !== 'direct' &&
     routeDecision.resolvedModel &&
     routeDecision.resolvedModel !== parsedReq.model
   ) {
-    activeBody = rewriteRequestBodyModel(activeBody, routeDecision.resolvedModel);
-    activeBodyBuf = Buffer.from(JSON.stringify(activeBody), 'utf8');
-    parsedReq = parseProviderRequest(provider, activeBody, urlObj.pathname);
-    tags.push(`routed:${routeDecision.reason}`);
+    const routedProvider = !isExplicitTarget
+      ? inferProviderFromModelName(routeDecision.resolvedModel, provider)
+      : provider;
+    if (isSameProtocolProvider(provider, routedProvider)) {
+      activeModel = routeDecision.resolvedModel;
+      activeProvider = routedProvider;
+      if (provider === 'gemini') {
+        activePathname = rewriteGeminiEndpointModel(activePathname, routeDecision.resolvedModel);
+      } else {
+        activeBody = rewriteRequestBodyModel(activeBody, routeDecision.resolvedModel);
+        activeBodyBuf = Buffer.from(JSON.stringify(activeBody), 'utf8');
+        bodyRewritten = true;
+      }
+      parsedReq = parseProviderRequest(activeProvider, activeBody, activePathname);
+      tags.push(`routed:${routeDecision.reason}`);
+    } else {
+      tags.push(`route-skipped:${routeDecision.resolvedModel}`);
+    }
   }
 
-  const cassetteKey = computeCassetteKey({
-    provider,
-    endpoint: cleanEndpoint,
-    model: activeModel,
-    systemPrompt: parsedReq.systemPrompt,
-    messages: parsedReq.messages,
-    tools: parsedReq.tools,
-    temperature: parsedReq.temperature,
-    stream: parsedReq.stream,
-  });
+  const computeKeyFor = (p: Provider, ep: string, m: string) =>
+    computeCassetteKey({
+      provider: p,
+      endpoint: ep,
+      model: m,
+      systemPrompt: parsedReq.systemPrompt,
+      messages: parsedReq.messages,
+      tools: parsedReq.tools,
+      temperature: parsedReq.temperature,
+      stream: parsedReq.stream,
+    });
+
+  const cassetteKey = computeKeyFor(activeProvider, activePathname, activeModel);
 
   // 3. Check Cassette Cache when in replay mode
   if (settings.proxyMode === 'replay') {
@@ -683,15 +858,15 @@ export async function handleProxyRequest(
 
       if (cassette.streamed && cassette.sseChunks && cassette.sseChunks.length > 0) {
         const ssePayload = cassette.sseChunks.join('');
-        const parsedRes = parseProviderResponse(provider, ssePayload, true);
+        const parsedRes = parseProviderResponse(activeProvider, ssePayload, true);
         const trace = finalizeTrace({
           traceId,
           sessionId,
           parentTraceId,
           agentName,
-          provider,
+          provider: activeProvider,
           model: parsedRes.model ?? cassette.model,
-          endpoint: cleanEndpoint,
+          endpoint: activePathname,
           method,
           status: 'cached',
           httpStatus: cassette.httpStatus,
@@ -711,28 +886,40 @@ export async function handleProxyRequest(
         });
         persistTraceAndGuardrails(store, bus, trace, settings);
 
-        res.writeHead(cassette.httpStatus, {
-          'content-type': 'text/event-stream; charset=utf-8',
-          'cache-control': 'no-cache',
-          'x-glassbox-trace-id': trace.id,
-          'x-glassbox-cache': 'HIT',
-        });
+        const replayHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(cassette.responseHeaders || {})) {
+          const lower = k.toLowerCase();
+          if (
+            lower !== 'content-length' &&
+            lower !== 'transfer-encoding' &&
+            lower !== 'content-encoding'
+          ) {
+            replayHeaders[k] = v;
+          }
+        }
+        replayHeaders['content-type'] = 'text/event-stream; charset=utf-8';
+        replayHeaders['cache-control'] = 'no-cache';
+        replayHeaders['x-glassbox-trace-id'] = trace.id;
+        replayHeaders['x-glassbox-cache'] = 'HIT';
+
+        res.writeHead(cassette.httpStatus, replayHeaders);
         for (const chunk of cassette.sseChunks) {
+          if (res.destroyed || res.writableEnded) break;
           res.write(chunk);
         }
         res.end();
         return;
       }
 
-      const parsedRes = parseProviderResponse(provider, cassette.responseBody, false);
+      const parsedRes = parseProviderResponse(activeProvider, cassette.responseBody, false);
       const trace = finalizeTrace({
         traceId,
         sessionId,
         parentTraceId,
         agentName,
-        provider,
+        provider: activeProvider,
         model: parsedRes.model ?? cassette.model,
-        endpoint: cleanEndpoint,
+        endpoint: activePathname,
         method,
         status: 'cached',
         httpStatus: cassette.httpStatus,
@@ -760,9 +947,58 @@ export async function handleProxyRequest(
       res.end(JSON.stringify(cassette.responseBody));
       return;
     }
+
+    if (settings.security.strictReplay) {
+      const durationMs = Math.max(1, Date.now() - startedMs);
+      const errMsg = `Strict replay cassette miss for ${activeProvider}/${activeModel} (${activePathname}).`;
+      const errorBody = {
+        error: { message: errMsg, type: 'cassette_miss', cacheKey: cassetteKey },
+      };
+      const trace = finalizeTrace({
+        traceId,
+        sessionId,
+        parentTraceId,
+        agentName,
+        provider: activeProvider,
+        model: activeModel,
+        endpoint: activePathname,
+        method,
+        status: 'error',
+        httpStatus: 404,
+        streamed: false,
+        cacheHit: false,
+        chaosInjected: false,
+        startedAt,
+        durationMs,
+        ttftMs: null,
+        parsedReq,
+        parsedRes: {
+          outputText: '',
+          outputThinking: '',
+          outputToolCalls: [],
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          errorMessage: errMsg,
+        },
+        tags: [...tags, 'cassette-miss'],
+        headers,
+        requestBody: activeBody,
+        responseBody: errorBody,
+        settings,
+      });
+      persistTraceAndGuardrails(store, bus, trace, settings);
+      res.writeHead(404, {
+        'content-type': 'application/json',
+        'x-glassbox-trace-id': trace.id,
+        'x-glassbox-cache': 'MISS',
+      });
+      res.end(JSON.stringify(errorBody));
+      return;
+    }
   }
 
-  // 4. Forward to Upstream (with Retry & Automatic Fallback Chains)
+  // 4. Forward to Upstream (with Retry, Safe Fallback Chains, Abort Propagation & Timeout)
   const candidateModels = settings.routing.enabled
     ? [activeModel, ...routeDecision.fallbackModels]
     : [activeModel];
@@ -771,141 +1007,211 @@ export async function handleProxyRequest(
     : 0;
   const baseRetryDelayMs = Math.max(50, settings.routing.retryDelayMs ?? 300);
 
+  const abortController = new AbortController();
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort(new Error('Client disconnected'));
+    }
+  };
+  res.once('close', onClientClose);
+
+  const upstreamTimeoutMs =
+    typeof settings.security.upstreamTimeoutMs === 'number' &&
+    settings.security.upstreamTimeoutMs >= 0
+      ? settings.security.upstreamTimeoutMs
+      : 600_000;
+  const timeoutTimer =
+    upstreamTimeoutMs > 0
+      ? setTimeout(
+          () => abortController.abort(new Error(`Upstream timeout after ${upstreamTimeoutMs}ms`)),
+          upstreamTimeoutMs,
+        )
+      : null;
+  if (timeoutTimer && typeof timeoutTimer.unref === 'function') {
+    timeoutTimer.unref();
+  }
+
   let upstreamRes: Response | null = null;
   let lastError: Error | null = null;
   let usedTargetUrl = initialTargetUrl;
   let finalModel = activeModel;
-  let finalProvider = provider;
+  let finalProvider: Provider = activeProvider;
+  let finalPathname = activePathname;
+  let sseStarted = false;
 
-  outer: for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
-    const candidateModel = candidateModels[mIdx]!;
-    if (mIdx > 0) {
-      tags.push(`fallback:${finalModel}->${candidateModel}`);
-      activeBody = rewriteRequestBodyModel(activeBody, candidateModel);
-      activeBodyBuf = Buffer.from(JSON.stringify(activeBody), 'utf8');
-      finalModel = candidateModel;
-      if (!urlObj.pathname.startsWith('/proxy/')) {
-        finalProvider = inferProviderFromModelName(candidateModel, provider);
+  try {
+    outer: for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+      const candidateModel = candidateModels[mIdx]!;
+      let candidateProvider = finalProvider;
+      let candidatePathname = finalPathname;
+
+      if (mIdx > 0) {
+        if (!isExplicitTarget) {
+          const inferred = inferProviderFromModelName(candidateModel, provider);
+          if (!isSameProtocolProvider(provider, inferred)) {
+            tags.push(`fallback-skipped:${candidateModel}`);
+            continue outer;
+          }
+          candidateProvider = inferred;
+        }
+        tags.push(`fallback:${finalModel}->${candidateModel}`);
+        if (candidateProvider === 'gemini') {
+          candidatePathname = rewriteGeminiEndpointModel(urlObj.pathname, candidateModel);
+        } else {
+          activeBody = rewriteRequestBodyModel(activeBody, candidateModel);
+          activeBodyBuf = Buffer.from(JSON.stringify(activeBody), 'utf8');
+          bodyRewritten = true;
+        }
+        finalModel = candidateModel;
+        finalProvider = candidateProvider;
+        finalPathname = candidatePathname;
+        parsedReq = parseProviderRequest(finalProvider, activeBody, finalPathname);
       }
-    }
 
-    const { targetUrl: candidateUrl } = resolveUpstreamTarget(
-      urlObj.pathname,
-      urlObj.search,
-      headers,
-      finalProvider,
-      settings,
-    );
-    usedTargetUrl = candidateUrl;
+      const { targetUrl: candidateUrl } = resolveUpstreamTarget(
+        finalPathname,
+        urlObj.search,
+        headers,
+        finalProvider,
+        settings,
+      );
+      usedTargetUrl = candidateUrl;
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        const attemptRes = await fetch(candidateUrl, {
-          method,
-          headers: buildForwardHeaders(headers, candidateUrl),
-          body:
-            method === 'GET' || method === 'HEAD'
-              ? undefined
-              : (new Uint8Array(activeBodyBuf) as unknown as NonNullable<
-                  Parameters<typeof fetch>[1]
-                >['body']),
-        });
+      // Re-validate fallback target URLs against SSRF guard
+      if (mIdx > 0 || candidateUrl !== initialTargetUrl) {
+        const candidateSsrf = await validateProxyTargetUrlWithDns(
+          candidateUrl,
+          settings.security.allowPrivateUpstreams,
+          trustedOrigins,
+        );
+        if (!candidateSsrf.allowed) {
+          lastError = new Error(candidateSsrf.reason || 'Fallback target blocked by SSRF guard.');
+          tags.push(`fallback-ssrf-blocked:${candidateModel}`);
+          continue outer;
+        }
+      }
 
-        upstreamRes = attemptRes;
-        lastError = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (abortController.signal.aborted) {
+          lastError = new Error('Client aborted request');
+          break outer;
+        }
+        try {
+          const attemptRes = await fetch(candidateUrl, {
+            method,
+            headers: buildForwardHeaders(headers, candidateUrl, bodyRewritten),
+            redirect: 'manual',
+            signal: abortController.signal,
+            body:
+              method === 'GET' || method === 'HEAD'
+                ? undefined
+                : (new Uint8Array(activeBodyBuf) as unknown as NonNullable<
+                    Parameters<typeof fetch>[1]
+                  >['body']),
+          });
 
-        const hasMoreAttempts = attempt < maxRetries;
-        const hasFallback = mIdx < candidateModels.length - 1;
-        if (
-          settings.routing.enabled &&
-          isRetryableHttpStatus(attemptRes.status) &&
-          (hasMoreAttempts || hasFallback)
-        ) {
-          // Consume/discard error body before retry/fallback
-          await attemptRes.text().catch(() => '');
-          if (hasMoreAttempts) {
+          upstreamRes = attemptRes;
+          lastError = null;
+
+          const hasMoreAttempts = attempt < maxRetries;
+          const hasFallback = mIdx < candidateModels.length - 1;
+          if (
+            settings.routing.enabled &&
+            isRetryableHttpStatus(attemptRes.status) &&
+            (hasMoreAttempts || hasFallback)
+          ) {
+            const retryAfterMs = parseRetryAfterMs(attemptRes.headers.get('retry-after'));
+            await attemptRes.text().catch(() => '');
+            if (hasMoreAttempts) {
+              tags.push(`retry:${attempt + 1}`);
+              await sleep(retryAfterMs ?? baseRetryDelayMs * (attempt + 1));
+              continue;
+            }
+            continue outer;
+          }
+
+          break outer;
+        } catch (err) {
+          lastError = err as Error;
+          upstreamRes = null;
+          if (abortController.signal.aborted) {
+            break outer;
+          }
+          const hasMoreAttempts = attempt < maxRetries;
+          const hasFallback = mIdx < candidateModels.length - 1;
+          if (settings.routing.enabled && hasMoreAttempts) {
             tags.push(`retry:${attempt + 1}`);
             await sleep(baseRetryDelayMs * (attempt + 1));
             continue;
           }
-          // Exhausted retries for this model -> move to next fallback candidate
-          continue outer;
+          if (settings.routing.enabled && hasFallback) {
+            continue outer;
+          }
+          break outer;
         }
-
-        break outer;
-      } catch (err) {
-        lastError = err as Error;
-        upstreamRes = null;
-        const hasMoreAttempts = attempt < maxRetries;
-        const hasFallback = mIdx < candidateModels.length - 1;
-        if (settings.routing.enabled && hasMoreAttempts) {
-          tags.push(`retry:${attempt + 1}`);
-          await sleep(baseRetryDelayMs * (attempt + 1));
-          continue;
-        }
-        if (settings.routing.enabled && hasFallback) {
-          continue outer;
-        }
-        break outer;
       }
     }
-  }
 
-  if (!upstreamRes) {
-    const durationMs = Math.max(1, Date.now() - startedMs);
-    const errMsg = `Upstream proxy error (${usedTargetUrl}): ${lastError?.message ?? 'Unknown network error'}`;
-    const trace = finalizeTrace({
-      traceId,
-      sessionId,
-      parentTraceId,
-      agentName,
-      provider: finalProvider,
-      model: finalModel,
-      endpoint: cleanEndpoint,
-      method,
-      status: 'error',
-      httpStatus: 502,
-      streamed: false,
-      cacheHit: false,
-      chaosInjected: false,
-      startedAt,
-      durationMs,
-      ttftMs: null,
-      parsedReq,
-      parsedRes: {
-        outputText: '',
-        outputThinking: '',
-        outputToolCalls: [],
-        inputTokens: 0,
-        outputTokens: 0,
-        cachedTokens: 0,
-        errorMessage: errMsg,
-      },
-      tags,
-      headers,
-      requestBody: activeBody,
-      responseBody: { error: { message: errMsg } },
-      settings,
-    });
+    if (!upstreamRes) {
+      const durationMs = Math.max(1, Date.now() - startedMs);
+      const errMsg = `Upstream proxy error (${usedTargetUrl}): ${lastError?.message ?? 'Unknown network error'}`;
+      const trace = finalizeTrace({
+        traceId,
+        sessionId,
+        parentTraceId,
+        agentName,
+        provider: finalProvider,
+        model: finalModel,
+        endpoint: finalPathname,
+        method,
+        status: 'error',
+        httpStatus: 502,
+        streamed: false,
+        cacheHit: false,
+        chaosInjected: false,
+        startedAt,
+        durationMs,
+        ttftMs: null,
+        parsedReq,
+        parsedRes: {
+          outputText: '',
+          outputThinking: '',
+          outputToolCalls: [],
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          errorMessage: errMsg,
+        },
+        tags,
+        headers,
+        requestBody: activeBody,
+        responseBody: { error: { message: errMsg } },
+        settings,
+      });
 
-    persistTraceAndGuardrails(store, bus, trace, settings);
+      persistTraceAndGuardrails(store, bus, trace, settings);
 
-    res.writeHead(502, {
-      'content-type': 'application/json',
-      'x-glassbox-trace-id': trace.id,
-    });
-    res.end(JSON.stringify({ error: { message: errMsg, type: 'proxy_error' } }));
-    return;
-  }
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(502, {
+          'content-type': 'application/json',
+          'x-glassbox-trace-id': trace.id,
+        });
+        res.end(JSON.stringify({ error: { message: errMsg, type: 'proxy_error' } }));
+      }
+      return;
+    }
 
-  try {
     const contentType = upstreamRes.headers.get('content-type') || 'application/json';
     const isSse = contentType.includes('text/event-stream');
 
     const responseHeadersOut: Record<string, string> = {};
     upstreamRes.headers.forEach((value, key) => {
       const lower = key.toLowerCase();
-      if (lower === 'content-encoding' || lower === 'transfer-encoding' || lower === 'content-length') {
+      if (
+        lower === 'content-encoding' ||
+        lower === 'transfer-encoding' ||
+        lower === 'content-length'
+      ) {
         return;
       }
       responseHeadersOut[key] = value;
@@ -916,21 +1222,24 @@ export async function handleProxyRequest(
       responseHeadersOut['x-glassbox-routed-model'] = finalModel;
     }
 
+    const finalCassetteKey = computeKeyFor(finalProvider, finalPathname, finalModel);
+
     if (isSse && upstreamRes.body) {
+      sseStarted = true;
       res.writeHead(upstreamRes.status, responseHeadersOut);
 
       // Emit live streaming trace start event immediately
       const previewInput =
         parsedReq.messages.findLast((m) => m.role === 'user')?.content.slice(0, 120) ||
         parsedReq.systemPrompt.slice(0, 120) ||
-        cleanEndpoint;
+        finalPathname;
       bus.emit('trace_start', {
         id: traceId,
         sessionId,
         agentName,
         provider: finalProvider,
         model: finalModel,
-        endpoint: cleanEndpoint,
+        endpoint: finalPathname,
         status: 'streaming',
         httpStatus: upstreamRes.status,
         streamed: true,
@@ -942,45 +1251,103 @@ export async function handleProxyRequest(
       const reader = upstreamRes.body.getReader();
       const decoder = new TextDecoder();
       const sseChunks: string[] = [];
+      const maxSseBytes = Math.max(
+        256 * 1024,
+        settings.security.maxBodyBytes || 10 * 1024 * 1024,
+      );
+      let sseBufferedBytes = 0;
+      let sseTruncatedByCap = false;
+      let sseLineBuf = '';
       let ttftMs: number | null = null;
       let streamedText = '';
       let lastDeltaEmitMs = 0;
+      let corruptedByChaos = false;
+      const shouldCorruptStream = chaosActive && Boolean(settings.chaos.corruptStream);
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (ttftMs === null) {
-          ttftMs = Math.max(1, Date.now() - startedMs);
-        }
-        const chunkText = decoder.decode(value, { stream: true });
-        sseChunks.push(chunkText);
-        res.write(value);
+      try {
+        while (true) {
+          if (abortController.signal.aborted || res.destroyed || res.writableEnded) {
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (ttftMs === null) {
+            ttftMs = Math.max(1, Date.now() - startedMs);
+          }
+          const chunkText = decoder.decode(value, { stream: true });
+          if (sseBufferedBytes + value.byteLength <= maxSseBytes) {
+            sseChunks.push(chunkText);
+            sseBufferedBytes += value.byteLength;
+          } else {
+            sseTruncatedByCap = true;
+          }
 
-        const delta = extractSseIncrementalText(chunkText);
-        if (delta) {
-          streamedText += delta;
-          const nowMs = Date.now();
-          if (nowMs - lastDeltaEmitMs >= 100) {
-            lastDeltaEmitMs = nowMs;
-            bus.emit('trace_delta', {
-              id: traceId,
-              outputText: streamedText,
-              ttftMs,
-              elapsedMs: nowMs - startedMs,
-            });
+          if (!res.destroyed && !res.writableEnded) {
+            res.write(value);
+          }
+
+          // Line-buffered incremental SSE parsing so TCP packet splits never drop deltas
+          sseLineBuf += chunkText;
+          const splitLines = sseLineBuf.split(/\r?\n/);
+          sseLineBuf = splitLines.pop() ?? '';
+          const delta = extractSseIncrementalText(splitLines);
+          if (delta) {
+            streamedText += delta;
+            const nowMs = Date.now();
+            if (nowMs - lastDeltaEmitMs >= 100) {
+              lastDeltaEmitMs = nowMs;
+              bus.emit('trace_delta', {
+                id: traceId,
+                outputText: streamedText,
+                ttftMs,
+                elapsedMs: nowMs - startedMs,
+              });
+            }
+          }
+
+          if (shouldCorruptStream && sseChunks.length >= 2) {
+            corruptedByChaos = true;
+            await reader.cancel().catch(() => {});
+            break;
           }
         }
+      } finally {
+        reader.releaseLock();
       }
+
       const tail = decoder.decode();
-      if (tail) sseChunks.push(tail);
-      res.end();
+      if (tail) {
+        if (!sseTruncatedByCap) sseChunks.push(tail);
+        sseLineBuf += tail;
+      }
+      if (sseLineBuf.trim()) {
+        const tailDelta = extractSseIncrementalText([sseLineBuf]);
+        if (tailDelta) streamedText += tailDelta;
+      }
+
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
 
       const durationMs = Math.max(1, Date.now() - startedMs);
       const rawSse = sseChunks.join('');
       const parsedRes = parseProviderResponse(finalProvider, rawSse, true);
 
-      const status: TraceStatus =
-        upstreamRes.status >= 400 || parsedRes.errorMessage ? 'error' : 'ok';
+      if (corruptedByChaos) {
+        tags.push('chaos-corrupt-stream');
+        parsedRes.errorMessage =
+          parsedRes.errorMessage || 'Glassbox Chaos: SSE stream intentionally truncated mid-flight.';
+      }
+      if (sseTruncatedByCap) {
+        tags.push('sse-buffer-capped');
+      }
+
+      const status: TraceStatus = corruptedByChaos
+        ? 'chaos_injected'
+        : upstreamRes.status >= 400 || parsedRes.errorMessage
+          ? 'error'
+          : 'ok';
 
       const trace = finalizeTrace({
         traceId,
@@ -989,13 +1356,13 @@ export async function handleProxyRequest(
         agentName,
         provider: finalProvider,
         model: parsedRes.model ?? finalModel,
-        endpoint: cleanEndpoint,
+        endpoint: finalPathname,
         method,
         status,
         httpStatus: upstreamRes.status,
         streamed: true,
         cacheHit: false,
-        chaosInjected: false,
+        chaosInjected: corruptedByChaos,
         startedAt,
         durationMs,
         ttftMs,
@@ -1004,18 +1371,27 @@ export async function handleProxyRequest(
         tags,
         headers,
         requestBody: activeBody,
-        responseBody: { streamed: true, chunks: sseChunks.length },
+        responseBody: {
+          streamed: true,
+          chunks: sseChunks.length,
+          ...(sseTruncatedByCap ? { truncatedAtBytes: maxSseBytes } : {}),
+        },
         settings,
       });
 
       persistTraceAndGuardrails(store, bus, trace, settings);
 
-      if (settings.proxyMode === 'record' && upstreamRes.status < 400) {
+      if (
+        settings.proxyMode === 'record' &&
+        upstreamRes.status < 400 &&
+        !corruptedByChaos &&
+        !sseTruncatedByCap
+      ) {
         saveCassette(store, {
-          cacheKey: cassetteKey,
+          cacheKey: finalCassetteKey,
           provider: finalProvider,
           model: trace.model,
-          endpoint: cleanEndpoint,
+          endpoint: finalPathname,
           streamed: true,
           httpStatus: upstreamRes.status,
           responseHeaders: responseHeadersOut,
@@ -1028,10 +1404,14 @@ export async function handleProxyRequest(
       return;
     }
 
-    // Non-streaming response
-    const resText = await upstreamRes.text();
-    let resJson: unknown = resText;
-    if (contentType.includes('json')) {
+    // Non-streaming response (binary-safe buffer handling)
+    const resBuf = Buffer.from(await upstreamRes.arrayBuffer());
+    const textLike = isTextContentType(contentType);
+    const resText = textLike ? resBuf.toString('utf8') : '';
+    let resJson: unknown = textLike
+      ? resText
+      : { binary: true, contentType, bytes: resBuf.byteLength };
+    if (contentType.toLowerCase().includes('json')) {
       try {
         resJson = JSON.parse(resText);
       } catch {
@@ -1040,7 +1420,17 @@ export async function handleProxyRequest(
     }
 
     const durationMs = Math.max(1, Date.now() - startedMs);
-    const parsedRes = parseProviderResponse(finalProvider, resJson, false);
+    const parsedRes = textLike
+      ? parseProviderResponse(finalProvider, resJson, false)
+      : {
+          outputText: '',
+          outputThinking: '',
+          outputToolCalls: [],
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          errorMessage: upstreamRes.status >= 400 ? `HTTP ${upstreamRes.status}` : null,
+        };
     const status: TraceStatus =
       upstreamRes.status >= 400 || parsedRes.errorMessage ? 'error' : 'ok';
 
@@ -1051,7 +1441,7 @@ export async function handleProxyRequest(
       agentName,
       provider: finalProvider,
       model: parsedRes.model ?? finalModel,
-      endpoint: cleanEndpoint,
+      endpoint: finalPathname,
       method,
       status,
       httpStatus: upstreamRes.status,
@@ -1072,12 +1462,12 @@ export async function handleProxyRequest(
 
     persistTraceAndGuardrails(store, bus, trace, settings);
 
-    if (settings.proxyMode === 'record' && upstreamRes.status < 400) {
+    if (settings.proxyMode === 'record' && upstreamRes.status < 400 && textLike) {
       saveCassette(store, {
-        cacheKey: cassetteKey,
+        cacheKey: finalCassetteKey,
         provider: finalProvider,
         model: trace.model,
-        endpoint: cleanEndpoint,
+        endpoint: finalPathname,
         streamed: false,
         httpStatus: upstreamRes.status,
         responseHeaders: responseHeadersOut,
@@ -1088,8 +1478,10 @@ export async function handleProxyRequest(
       });
     }
 
-    res.writeHead(upstreamRes.status, responseHeadersOut);
-    res.end(resText);
+    if (!res.writableEnded && !res.destroyed) {
+      res.writeHead(upstreamRes.status, responseHeadersOut);
+      res.end(resBuf);
+    }
   } catch (err) {
     const durationMs = Math.max(1, Date.now() - startedMs);
     const errMsg = `Upstream proxy error (${usedTargetUrl}): ${(err as Error).message}`;
@@ -1100,11 +1492,11 @@ export async function handleProxyRequest(
       agentName,
       provider: finalProvider,
       model: finalModel,
-      endpoint: cleanEndpoint,
+      endpoint: finalPathname,
       method,
       status: 'error',
       httpStatus: 502,
-      streamed: false,
+      streamed: sseStarted,
       cacheHit: false,
       chaosInjected: false,
       startedAt,
@@ -1129,13 +1521,25 @@ export async function handleProxyRequest(
 
     persistTraceAndGuardrails(store, bus, trace, settings);
 
-    if (!res.headersSent) {
-      res.writeHead(502, {
-        'content-type': 'application/json',
-        'x-glassbox-trace-id': trace.id,
-      });
+    if (!res.writableEnded && !res.destroyed) {
+      if (!res.headersSent) {
+        res.writeHead(502, {
+          'content-type': 'application/json',
+          'x-glassbox-trace-id': trace.id,
+        });
+        res.end(JSON.stringify({ error: { message: errMsg, type: 'proxy_error' } }));
+      } else if (sseStarted) {
+        res.write(
+          `event: error\ndata: ${JSON.stringify({ error: { message: errMsg, type: 'proxy_error' } })}\n\n`,
+        );
+        res.end();
+      } else {
+        res.end();
+      }
     }
-    res.end(JSON.stringify({ error: { message: errMsg, type: 'proxy_error' } }));
+  } finally {
+    res.off('close', onClientClose);
+    if (timeoutTimer) clearTimeout(timeoutTimer);
   }
 }
 
@@ -1166,41 +1570,65 @@ export function finalizeTrace(input: {
 }): TraceRecord {
   const redactionCfg = input.settings.redaction;
 
-  const reqRedacted = redactJson(
+  // Scrub auth/API-key headers separately so standard Authorization/x-api-key headers
+  // are always redacted from storage WITHOUT inflating payload redactionCount or PII_LEAK alerts.
+  const headersRedacted = redactJson(input.headers, redactionCfg);
+
+  const reqPayloadRedacted = redactJson(
     {
       systemPrompt: input.parsedReq.systemPrompt,
       messages: input.parsedReq.messages,
-      headers: input.headers,
-      requestBody: input.requestBody,
+      tools: input.parsedReq.tools,
     },
     redactionCfg,
   );
+  const rawReqBodyRedacted = redactJson(input.requestBody, redactionCfg);
 
-  const resRedacted = redactJson(
+  const resPayloadRedacted = redactJson(
     {
       outputText: input.parsedRes.outputText,
       outputThinking: input.parsedRes.outputThinking,
-      responseBody: input.responseBody,
+      outputToolCalls: input.parsedRes.outputToolCalls,
       errorMessage: input.parsedRes.errorMessage,
     },
     redactionCfg,
   );
+  const rawResBodyRedacted = redactJson(input.responseBody, redactionCfg);
 
-  const redactionCount = reqRedacted.redactionCount + resRedacted.redactionCount;
+  // Count PII/secrets from structured prompt/tool/output fields (avoiding double-count with raw body);
+  // fall back to raw body redactions only if structured fields had none (e.g. non-standard custom payloads).
+  const reqCount =
+    reqPayloadRedacted.redactionCount > 0
+      ? reqPayloadRedacted.redactionCount
+      : rawReqBodyRedacted.redactionCount;
+  const resCount =
+    resPayloadRedacted.redactionCount > 0
+      ? resPayloadRedacted.redactionCount
+      : rawResBodyRedacted.redactionCount;
+  const redactionCount = reqCount + resCount;
   const redactedCategories = Array.from(
-    new Set([...reqRedacted.categories, ...resRedacted.categories]),
+    new Set([
+      ...(reqPayloadRedacted.redactionCount > 0
+        ? reqPayloadRedacted.categories
+        : rawReqBodyRedacted.categories),
+      ...(resPayloadRedacted.redactionCount > 0
+        ? resPayloadRedacted.categories
+        : rawResBodyRedacted.categories),
+    ]),
   );
 
   const estimatedIn =
-    estimateTokens(reqRedacted.redacted.systemPrompt) +
-    reqRedacted.redacted.messages.reduce((s, m) => s + estimateTokens(m.content) + 4, 0);
+    estimateTokens(reqPayloadRedacted.redacted.systemPrompt) +
+    reqPayloadRedacted.redacted.messages.reduce((s, m) => s + estimateTokens(m.content) + 4, 0);
   const inputTokens =
     input.parsedRes.inputTokens > 0 ? input.parsedRes.inputTokens : estimatedIn;
   const outputTokens =
     input.parsedRes.outputTokens > 0
       ? input.parsedRes.outputTokens
-      : estimateTokens(resRedacted.redacted.outputText);
+      : estimateTokens(resPayloadRedacted.redacted.outputText);
   const cachedTokens = input.parsedRes.cachedTokens || 0;
+  const cacheCreationTokens =
+    (input.parsedRes as { cacheCreationTokens?: number }).cacheCreationTokens || 0;
 
   const costUsd = input.cacheHit
     ? 0
@@ -1211,12 +1639,13 @@ export function finalizeTrace(input: {
         cachedTokens,
         input.provider,
         input.settings.customPricing,
+        cacheCreationTokens,
       );
 
   const analysis = analyzeContext({
-    systemPrompt: reqRedacted.redacted.systemPrompt,
-    messages: reqRedacted.redacted.messages,
-    tools: input.parsedReq.tools,
+    systemPrompt: reqPayloadRedacted.redacted.systemPrompt,
+    messages: reqPayloadRedacted.redacted.messages,
+    tools: reqPayloadRedacted.redacted.tools,
     model: input.model,
     provider: input.provider,
     reportedInputTokens: inputTokens,
@@ -1224,8 +1653,8 @@ export function finalizeTrace(input: {
     outputText:
       input.status === 'error' || input.status === 'chaos_injected'
         ? undefined
-        : resRedacted.redacted.outputText,
-    outputToolCallsCount: input.parsedRes.outputToolCalls.length,
+        : resPayloadRedacted.redacted.outputText,
+    outputToolCallsCount: resPayloadRedacted.redacted.outputToolCalls.length,
     redactionCount,
   });
 
@@ -1255,15 +1684,16 @@ export function finalizeTrace(input: {
     inputTokens,
     outputTokens,
     cachedTokens,
+    cacheCreationTokens,
     totalTokens: inputTokens + outputTokens,
     costUsd,
     temperature: input.parsedReq.temperature,
-    systemPrompt: reqRedacted.redacted.systemPrompt,
-    messages: reqRedacted.redacted.messages,
-    tools: input.parsedReq.tools,
-    outputText: resRedacted.redacted.outputText,
-    outputThinking: resRedacted.redacted.outputThinking,
-    outputToolCalls: input.parsedRes.outputToolCalls,
+    systemPrompt: reqPayloadRedacted.redacted.systemPrompt,
+    messages: reqPayloadRedacted.redacted.messages,
+    tools: reqPayloadRedacted.redacted.tools,
+    outputText: resPayloadRedacted.redacted.outputText,
+    outputThinking: resPayloadRedacted.redacted.outputThinking,
+    outputToolCalls: resPayloadRedacted.redacted.outputToolCalls,
     contextBreakdown: analysis.breakdown,
     warnings: analysis.warnings,
     redactionCount,
@@ -1271,10 +1701,10 @@ export function finalizeTrace(input: {
     tags: Array.from(new Set(input.tags)),
     starred: false,
     notes: '',
-    requestHeaders: reqRedacted.redacted.headers,
-    requestBody: reqRedacted.redacted.requestBody,
-    responseBody: resRedacted.redacted.responseBody,
-    errorMessage: resRedacted.redacted.errorMessage,
+    requestHeaders: headersRedacted.redacted,
+    requestBody: rawReqBodyRedacted.redacted,
+    responseBody: rawResBodyRedacted.redacted,
+    errorMessage: resPayloadRedacted.redacted.errorMessage,
   };
 }
 
@@ -1294,7 +1724,8 @@ export function persistTraceAndGuardrails(
   }
 
   store.insertTrace(trace);
-  bus.emit('trace', trace);
+  // Broadcast lightweight TraceSummary instead of multi-MB raw request/response JSON blobs
+  bus.emit('trace', store.toTraceSummary(trace));
 
   // Automatic retention pruning every 25 inserts when enabled
   retentionInsertCounter++;

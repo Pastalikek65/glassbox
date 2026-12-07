@@ -10,7 +10,7 @@ export const DEFAULT_ROUTING_CONFIG: RoutingConfig = {
   },
   fallbackChains: {
     'gpt-4.1': ['gpt-4o', 'gpt-4.1-mini'],
-    'claude-3-7-sonnet': ['claude-3-5-sonnet', 'gpt-4.1'],
+    'claude-3-7-sonnet': ['claude-sonnet-4-5', 'claude-3-5-sonnet'],
     'gemini-2.5-pro': ['gemini-2.5-flash'],
   },
   maxRetries: 1,
@@ -98,11 +98,12 @@ function isFrontierExpensiveModel(model: string): boolean {
   return (
     m === 'gpt-4.1' ||
     m === 'gpt-4o' ||
-    m.startsWith('o1') ||
-    m.startsWith('o3') ||
+    (m.startsWith('gpt-5') && !m.includes('mini') && !m.includes('nano')) ||
+    /^o[134](-pro)?($|-\d)/.test(m) ||
     m.includes('opus') ||
     m.includes('sonnet') ||
-    m.includes('gemini-2.5-pro')
+    m.includes('gemini-2.5-pro') ||
+    m.includes('gemini-3-pro')
   );
 }
 
@@ -119,6 +120,17 @@ export function rewriteRequestBodyModel(body: unknown, nextModel: string): unkno
     return { ...obj, model: nextModel };
   }
   return body;
+}
+
+export function rewriteGeminiEndpointModel(pathname: string, nextModel: string): string {
+  if (!nextModel) return pathname;
+  return pathname.replace(/(\/models\/)([^/:?]+)/i, `$1${encodeURIComponent(nextModel)}`);
+}
+
+export function isSameProtocolProvider(a: Provider, b: Provider): boolean {
+  if (a === b) return true;
+  const openAiCompat = new Set<Provider>(['openai', 'ollama', 'custom']);
+  return openAiCompat.has(a) && openAiCompat.has(b);
 }
 
 export function inferProviderFromModelName(model: string, currentProvider: Provider): Provider {

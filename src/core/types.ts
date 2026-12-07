@@ -91,6 +91,8 @@ export interface TraceRecord {
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
+  /** Prompt-cache write tokens (Anthropic `cache_creation_input_tokens`). Included in inputTokens. */
+  cacheCreationTokens?: number;
   totalTokens: number;
   costUsd: number;
   temperature: number | null;
@@ -189,7 +191,15 @@ export interface CacheBreakAnalysis {
   divergeOffset: number;
   divergeLine: number;
   reason: string;
-  suspectedPattern: 'timestamp' | 'uuid' | 'request_id' | 'dynamic_edit' | 'none';
+  suspectedPattern:
+    | 'timestamp'
+    | 'uuid'
+    | 'request_id'
+    | 'tool_schema_order'
+    | 'tool_schema_edit'
+    | 'message_prefix'
+    | 'dynamic_edit'
+    | 'none';
   wastedTokens: number;
   estimatedWastedUsd: number;
   prevSnippet: string;
@@ -370,6 +380,13 @@ export interface SecurityConfig {
   allowPrivateUpstreams: boolean;
   maxBodyBytes: number;
   requireAuthToken: boolean;
+  /**
+   * When true and proxyMode === 'replay', a cassette miss returns HTTP 404 instead of
+   * silently forwarding the request to the live (paid) upstream API.
+   */
+  strictReplay?: boolean;
+  /** Upstream request timeout in milliseconds (0 = no timeout). Defaults to 600000 (10 min). */
+  upstreamTimeoutMs?: number;
 }
 
 export interface DbHealthStats {
@@ -447,6 +464,8 @@ export interface EvalAssertionResult {
   assertion: EvalAssertion;
   passed: boolean;
   message: string;
+  /** How an `llm_judge` assertion was scored: a real LLM call or the offline heuristic rubric. */
+  judgeMode?: 'llm' | 'heuristic';
 }
 
 export interface EvalCaseResult {

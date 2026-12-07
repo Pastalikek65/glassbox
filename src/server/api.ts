@@ -5,6 +5,7 @@ import { evaluateAssertion, evaluateSuiteAgainstTraces } from '../core/evaluator
 import {
   exportTracesToHtml,
   exportTracesToJsonl,
+  exportTracesToMarkdown,
   exportTracesToOtlp,
 } from '../core/exporter.js';
 import { dispatchAlertWebhook } from '../core/guardrails.js';
@@ -14,6 +15,10 @@ import {
 } from '../core/parsers/index.js';
 import { listAllModelPricing } from '../core/pricing.js';
 import { DEFAULT_REDACTION_CONFIG, redactText } from '../core/redactor.js';
+import {
+  isAllowedLocalCorsOrigin,
+  validateProxyTargetUrlWithDns,
+} from '../core/security.js';
 import { createDemoSeedData } from '../core/seed.js';
 import { estimateTokens } from '../core/tokenizer.js';
 import type {
@@ -42,19 +47,44 @@ import {
   readRawBody,
 } from './proxy.js';
 
-function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
-  res.writeHead(statusCode, {
+class InvalidJsonBodyError extends Error {
+  public readonly statusCode = 400;
+  constructor(detail: string) {
+    super(`Invalid JSON request body: ${detail}`);
+    this.name = 'InvalidJsonBodyError';
+  }
+}
+
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  data: unknown,
+  corsOrigin?: string,
+): void {
+  const headers: Record<string, string> = {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
-  });
+  };
+  if (corsOrigin) {
+    headers['access-control-allow-origin'] = corsOrigin;
+    headers.vary = 'Origin';
+  }
+  res.writeHead(statusCode, headers);
   res.end(JSON.stringify(data));
 }
 
-async function readJsonBody<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
-  const buf = await readRawBody(req);
+async function readJsonBody<T = Record<string, unknown>>(
+  req: IncomingMessage,
+  maxBytes?: number,
+): Promise<T> {
+  const buf = await readRawBody(req, maxBytes);
   const raw = buf.toString('utf8').trim();
   if (!raw) return {} as T;
-  return JSON.parse(raw) as T;
+  try {
+    return JSON.parse(raw) as T;
+  } catch (err) {
+    throw new InvalidJsonBodyError((err as Error).message);
+  }
 }
 
 export async function handleApiRequest(
@@ -73,28 +103,58 @@ export async function handleApiRequest(
     return false;
   }
 
-  // CORS preflight
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  const originAllowed = isAllowedLocalCorsOrigin(originHeader, req.headers.host);
+  const allowedCorsOrigin = originHeader && originAllowed ? originHeader : undefined;
+  const maxBodyBytes = store.getSettings().security.maxBodyBytes;
+
+  // CORS preflight — strictly restricted to localhost / same-origin (never wildcard '*')
   if (method === 'OPTIONS') {
-    res.writeHead(204, {
-      'access-control-allow-origin': '*',
+    if (!originAllowed) {
+      sendJson(res, 403, { error: 'Cross-origin preflight blocked by Glassbox CORS policy.' });
+      return true;
+    }
+    const corsHeaders: Record<string, string> = {
       'access-control-allow-methods': 'GET, POST, PATCH, DELETE, OPTIONS',
       'access-control-allow-headers': 'content-type, authorization, x-glassbox-token',
-    });
+      vary: 'Origin',
+    };
+    if (allowedCorsOrigin) {
+      corsHeaders['access-control-allow-origin'] = allowedCorsOrigin;
+    }
+    res.writeHead(204, corsHeaders);
     res.end();
     return true;
   }
 
+  // Block cross-origin state-changing requests (defends localhost dev server against CSRF)
+  if (
+    originHeader &&
+    !originAllowed &&
+    (method === 'POST' || method === 'PATCH' || method === 'PUT' || method === 'DELETE')
+  ) {
+    sendJson(res, 403, { error: 'Cross-origin mutating request blocked by Glassbox CSRF guard.' });
+    return true;
+  }
+
+  if (allowedCorsOrigin) {
+    res.setHeader('access-control-allow-origin', allowedCorsOrigin);
+    res.setHeader('vary', 'Origin');
+  }
+
+  const reply = (statusCode: number, data: unknown) =>
+    sendJson(res, statusCode, data, allowedCorsOrigin);
+
   try {
-    // Health
+    // Health (fast O(1) count — no full-table analytics/sessions scan)
     if (pathname === '/api/health' && method === 'GET') {
       const settings = store.getSettings();
-      const analytics = store.getAnalytics();
-      sendJson(res, 200, {
+      reply(200, {
         ok: true,
         service: 'glassbox',
         version: GLASSBOX_VERSION,
         proxyMode: settings.proxyMode,
-        totalTraces: analytics.totals.totalTraces,
+        totalTraces: store.countTraces(),
         authRequired,
         fts5Enabled: store.fts5Enabled,
         pendingBreakpoints: breakpoints ? breakpoints.listPending().length : 0,
@@ -104,31 +164,59 @@ export async function handleApiRequest(
 
     // Live SSE Stream
     if (pathname === '/api/stream' && method === 'GET') {
-      res.writeHead(200, {
+      const sseHeaders: Record<string, string> = {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
         connection: 'keep-alive',
-      });
+      };
+      if (allowedCorsOrigin) {
+        sseHeaders['access-control-allow-origin'] = allowedCorsOrigin;
+        sseHeaders.vary = 'Origin';
+      }
+      res.writeHead(200, sseHeaders);
       res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
       const unsub = bus.subscribe(res);
+      let cleaned = false;
       const heartbeat = setInterval(() => {
-        if (!res.writableEnded) {
-          res.write(': heartbeat\n\n');
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.write(': heartbeat\n\n');
+          } catch {
+            cleanupStream();
+          }
+        } else {
+          cleanupStream();
         }
       }, 20_000);
-      req.on('close', () => {
+      if (typeof heartbeat.unref === 'function') {
+        heartbeat.unref();
+      }
+      const cleanupStream = () => {
+        if (cleaned) return;
+        cleaned = true;
         clearInterval(heartbeat);
         unsub();
-      });
+      };
+      req.once('close', cleanupStream);
+      res.once('close', cleanupStream);
+      res.once('error', cleanupStream);
       return true;
     }
 
     // Traces list & clear
     if (pathname === '/api/traces' && method === 'GET') {
       const sp = urlObj.searchParams;
-      const limit = sp.get('limit') ? Number(sp.get('limit')) : 100;
-      const offset = sp.get('offset') ? Number(sp.get('offset')) : 0;
-      const sortBy = (sp.get('sortBy') as 'started_at' | 'cost_usd' | 'duration_ms' | 'total_tokens' | null) ?? undefined;
+      const rawLimit = sp.get('limit');
+      const rawOffset = sp.get('offset');
+      const parsedLimit = rawLimit !== null && rawLimit.trim() !== '' ? Number(rawLimit) : 100;
+      const parsedOffset = rawOffset !== null && rawOffset.trim() !== '' ? Number(rawOffset) : 0;
+      const limit = Number.isFinite(parsedLimit)
+        ? Math.min(500, Math.max(1, Math.trunc(parsedLimit)))
+        : 100;
+      const offset = Number.isFinite(parsedOffset) ? Math.max(0, Math.trunc(parsedOffset)) : 0;
+      const sortBy =
+        (sp.get('sortBy') as 'started_at' | 'cost_usd' | 'duration_ms' | 'total_tokens' | null) ??
+        undefined;
       const sortDir = (sp.get('sortDir') as 'asc' | 'desc' | null) ?? undefined;
       const result = store.listTraces({
         q: sp.get('q') ?? undefined,
@@ -144,7 +232,7 @@ export async function handleApiRequest(
         limit,
         offset,
       });
-      sendJson(res, 200, { ...result, limit, offset });
+      reply(200, { ...result, limit, offset });
       return true;
     }
 
@@ -191,7 +279,19 @@ export async function handleApiRequest(
 
     // Sessions & Waterfall
     if (pathname === '/api/sessions' && method === 'GET') {
-      sendJson(res, 200, { sessions: store.listSessions() });
+      sendJson(res, 200, { sessions: store.listSessions() }, allowedCorsOrigin);
+      return true;
+    }
+
+    const sessionSummaryMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/summary$/);
+    if (sessionSummaryMatch && method === 'GET') {
+      const sessionId = decodeURIComponent(sessionSummaryMatch[1]!);
+      const summary = store.getSessionSummary(sessionId);
+      if (!summary) {
+        sendJson(res, 404, { error: 'Session not found' }, allowedCorsOrigin);
+        return true;
+      }
+      sendJson(res, 200, summary, allowedCorsOrigin);
       return true;
     }
 
@@ -246,9 +346,9 @@ export async function handleApiRequest(
 
       const replayedTrace = await executeTimeTravelReplay(baseTrace, body, store);
       store.insertTrace(replayedTrace);
-      bus.emit('trace', replayedTrace);
+      bus.emit('trace', store.toTraceSummary(replayedTrace));
 
-      sendJson(res, 200, buildReplayDiffResult(baseTrace, replayedTrace));
+      sendJson(res, 200, buildReplayDiffResult(baseTrace, replayedTrace), allowedCorsOrigin);
       return true;
     }
 
@@ -506,8 +606,22 @@ export async function handleApiRequest(
       return true;
     }
     if (pathname === '/api/guardrails/test-webhook' && method === 'POST') {
-      const body = await readJsonBody<{ webhookUrl?: string }>(req);
-      const url = body.webhookUrl ?? store.getSettings().guardrails.webhookUrl;
+      const body = await readJsonBody<{ webhookUrl?: string }>(req, maxBodyBytes);
+      const settings = store.getSettings();
+      const url = (body.webhookUrl ?? settings.guardrails.webhookUrl ?? '').trim();
+      const ssrfCheck = await validateProxyTargetUrlWithDns(
+        url,
+        settings.security.allowPrivateUpstreams,
+      );
+      if (!ssrfCheck.allowed) {
+        sendJson(
+          res,
+          403,
+          { ok: false, error: ssrfCheck.reason || 'Webhook URL blocked by SSRF guard.' },
+          allowedCorsOrigin,
+        );
+        return true;
+      }
       const result = await dispatchAlertWebhook(url, {
         id: `alt_test_${randomUUID().slice(0, 8)}`,
         severity: 'info',
@@ -521,7 +635,7 @@ export async function handleApiRequest(
         acknowledged: false,
         createdAt: new Date().toISOString(),
       });
-      sendJson(res, result.ok ? 200 : 400, result);
+      sendJson(res, result.ok ? 200 : 400, result, allowedCorsOrigin);
       return true;
     }
 
@@ -652,6 +766,14 @@ export async function handleApiRequest(
         res.end(exportTracesToHtml(traces));
         return true;
       }
+      if (format === 'markdown' || format === 'md') {
+        res.writeHead(200, {
+          'content-type': 'text/markdown; charset=utf-8',
+          'content-disposition': 'attachment; filename="glassbox-report.md"',
+        });
+        res.end(exportTracesToMarkdown(traces));
+        return true;
+      }
       res.writeHead(200, {
         'content-type': 'application/x-ndjson; charset=utf-8',
         'content-disposition': 'attachment; filename="glassbox-traces.jsonl"',
@@ -664,10 +786,14 @@ export async function handleApiRequest(
     return true;
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
-      sendJson(res, 413, { error: err.message });
+      sendJson(res, 413, { error: err.message }, allowedCorsOrigin);
       return true;
     }
-    sendJson(res, 500, { error: (err as Error).message });
+    if (err instanceof InvalidJsonBodyError) {
+      sendJson(res, 400, { error: err.message }, allowedCorsOrigin);
+      return true;
+    }
+    sendJson(res, 500, { error: (err as Error).message }, allowedCorsOrigin);
     return true;
   }
 }
@@ -982,7 +1108,7 @@ function inferProviderForModel(model: string, fallback: Provider): Provider {
 function hasUpstreamCredentials(provider: Provider): boolean {
   if (provider === 'openai') return Boolean(process.env.OPENAI_API_KEY);
   if (provider === 'anthropic') return Boolean(process.env.ANTHROPIC_API_KEY);
-  if (provider === 'gemini') return Boolean(process.env.GEMINI_API_KEY);
+  if (provider === 'gemini') return Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
   if (provider === 'ollama') return Boolean(process.env.OLLAMA_HOST || process.env.OLLAMA_BASE_URL);
   return false;
 }
@@ -995,6 +1121,15 @@ async function callLiveProviderForReplay(params: {
   messages: NormalizedMessage[];
   settings: GlassboxSettings;
 }): Promise<{ status: number; body: unknown; endpoint: string; requestBody: unknown }> {
+  const parseResponseBody = async (res: Response): Promise<unknown> => {
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { raw: text };
+    }
+  };
+
   if (params.provider === 'anthropic') {
     const endpoint = '/v1/messages';
     const requestBody = {
@@ -1008,6 +1143,7 @@ async function callLiveProviderForReplay(params: {
     };
     const res = await fetch(`${params.settings.upstreams.anthropic.replace(/\/+$/, '')}${endpoint}`, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         'content-type': 'application/json',
         'x-api-key': process.env.ANTHROPIC_API_KEY || '',
@@ -1015,7 +1151,35 @@ async function callLiveProviderForReplay(params: {
       },
       body: JSON.stringify(requestBody),
     });
-    const body = await res.json();
+    const body = await parseResponseBody(res);
+    return { status: res.status, body, endpoint, requestBody };
+  }
+
+  if (params.provider === 'gemini') {
+    const endpoint = `/v1beta/models/${encodeURIComponent(params.model)}:generateContent`;
+    const requestBody: Record<string, unknown> = {
+      ...(params.systemPrompt
+        ? { systemInstruction: { parts: [{ text: params.systemPrompt }] } }
+        : {}),
+      contents: params.messages.map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      })),
+      ...(params.temperature !== null
+        ? { generationConfig: { temperature: params.temperature } }
+        : {}),
+    };
+    const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
+    const res = await fetch(`${params.settings.upstreams.gemini.replace(/\/+$/, '')}${endpoint}`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'content-type': 'application/json',
+        ...(apiKey ? { 'x-goog-api-key': apiKey } : {}),
+      },
+      body: JSON.stringify(requestBody),
+    });
+    const body = await parseResponseBody(res);
     return { status: res.status, body, endpoint, requestBody };
   }
 
@@ -1041,10 +1205,11 @@ async function callLiveProviderForReplay(params: {
 
   const res = await fetch(`${baseUrl.replace(/\/+$/, '')}${endpoint}`, {
     method: 'POST',
+    redirect: 'manual',
     headers,
     body: JSON.stringify(requestBody),
   });
-  const body = await res.json();
+  const body = await parseResponseBody(res);
   return { status: res.status, body, endpoint, requestBody };
 }
 

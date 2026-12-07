@@ -95,6 +95,29 @@ function safeJson<T>(raw: unknown, fallback: T): T {
   }
 }
 
+function escapeLike(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+const TRACE_SUMMARY_COLUMNS = `
+  id, session_id, parent_trace_id, agent_name, provider, model, endpoint,
+  status, http_status, streamed, cache_hit, chaos_injected, started_at,
+  duration_ms, ttft_ms, tps, input_tokens, output_tokens, total_tokens,
+  cost_usd, system_prompt, messages_json, output_text, output_tool_calls_json,
+  warnings_json, redaction_count, tags_json, starred, error_message
+`;
+
+const SESSION_AGG_COLUMNS = `
+  session_id, agent_name, provider, model, status, warnings_json,
+  total_tokens, cost_usd, duration_ms, started_at, context_breakdown_json
+`;
+
+const ANALYTICS_COLUMNS = `
+  id, session_id, provider, model, status, cache_hit, started_at,
+  duration_ms, ttft_ms, input_tokens, output_tokens, cached_tokens,
+  total_tokens, cost_usd, warnings_json, redaction_count
+`;
+
 export class GlassboxStore {
   private readonly db: SqliteDatabase;
   public readonly dbPath: string;
@@ -252,6 +275,11 @@ export class GlassboxStore {
     if (!colNames.has('notes')) {
       this.db.exec("ALTER TABLE traces ADD COLUMN notes TEXT NOT NULL DEFAULT '';");
     }
+    if (!colNames.has('cache_creation_tokens')) {
+      this.db.exec(
+        'ALTER TABLE traces ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
 
     const existing = this.db
       .prepare('SELECT value_json FROM settings WHERE key = ?')
@@ -301,6 +329,10 @@ export class GlassboxStore {
         .map((m) => `${m.role}: ${m.content}`)
         .join('\n')
         .slice(0, 24_000);
+      const outputSearchText = [trace.outputText || '', trace.errorMessage || '']
+        .filter(Boolean)
+        .join('\n')
+        .slice(0, 24_000);
       this.db
         .prepare(
           `INSERT INTO traces_fts (
@@ -314,7 +346,7 @@ export class GlassboxStore {
           trace.sessionId,
           (trace.systemPrompt || '').slice(0, 16_000),
           messagesText,
-          (trace.outputText || '').slice(0, 24_000),
+          outputSearchText,
           (trace.tags || []).join(' '),
           trace.notes || '',
         );
@@ -440,12 +472,12 @@ export class GlassboxStore {
         `INSERT OR REPLACE INTO traces (
           id, session_id, parent_trace_id, agent_name, provider, model, endpoint, method,
           status, http_status, streamed, cache_hit, chaos_injected, started_at, completed_at,
-          duration_ms, ttft_ms, tps, input_tokens, output_tokens, cached_tokens, total_tokens,
-          cost_usd, temperature, system_prompt, messages_json, tools_json, output_text,
+          duration_ms, ttft_ms, tps, input_tokens, output_tokens, cached_tokens, cache_creation_tokens,
+          total_tokens, cost_usd, temperature, system_prompt, messages_json, tools_json, output_text,
           output_thinking, output_tool_calls_json, context_breakdown_json, warnings_json,
           redaction_count, redacted_categories_json, tags_json, starred, notes, request_headers_json,
           request_body_json, response_body_json, error_message
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         trace.id,
@@ -469,6 +501,7 @@ export class GlassboxStore {
         trace.inputTokens,
         trace.outputTokens,
         trace.cachedTokens,
+        trace.cacheCreationTokens ?? 0,
         trace.totalTokens,
         trace.costUsd,
         trace.temperature,
@@ -491,6 +524,11 @@ export class GlassboxStore {
         trace.errorMessage,
       );
     this.syncTraceFts(trace);
+  }
+
+  countTraces(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM traces').get();
+    return Number(row?.cnt ?? 0);
   }
 
   updateTraceMeta(
@@ -576,10 +614,38 @@ export class GlassboxStore {
     remainingCount: number;
   } {
     const cfg: RetentionConfig = { ...this.getSettings().retention, ...(override ?? {}) };
-    const beforeRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM traces').get();
-    const beforeCount = Number(beforeRow?.cnt ?? 0);
-
+    const beforeCount = this.countTraces();
     const starClause = cfg.keepStarred ? 'AND starred = 0' : '';
+
+    const deleteBatch = (ids: string[]): void => {
+      if (ids.length === 0) return;
+      const chunkSize = 400;
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        for (let i = 0; i < ids.length; i += chunkSize) {
+          const chunk = ids.slice(i, i + chunkSize);
+          const placeholders = chunk.map(() => '?').join(', ');
+          this.db.prepare(`DELETE FROM traces WHERE id IN (${placeholders})`).run(...chunk);
+          if (this.fts5Enabled) {
+            try {
+              this.db
+                .prepare(`DELETE FROM traces_fts WHERE trace_id IN (${placeholders})`)
+                .run(...chunk);
+            } catch {
+              // ignore FTS sync failure during prune
+            }
+          }
+        }
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      }
+    };
 
     // 1. Delete traces older than maxAgeDays
     if (cfg.maxAgeDays > 0) {
@@ -587,15 +653,12 @@ export class GlassboxStore {
       const oldRows = this.db
         .prepare(`SELECT id FROM traces WHERE started_at < ? ${starClause}`)
         .all(cutoffIso);
-      for (const r of oldRows) {
-        this.deleteTrace(String(r.id));
-      }
+      deleteBatch(oldRows.map((r) => String(r.id)));
     }
 
     // 2. Cap maximum number of traces (keeping newest + starred if keepStarred)
     if (cfg.maxTraces > 0) {
-      const countRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM traces').get();
-      const currentCount = Number(countRow?.cnt ?? 0);
+      const currentCount = this.countTraces();
       const excess = currentCount - cfg.maxTraces;
       if (excess > 0) {
         const victims = this.db
@@ -603,14 +666,11 @@ export class GlassboxStore {
             `SELECT id FROM traces ${cfg.keepStarred ? 'WHERE starred = 0' : ''} ORDER BY started_at ASC LIMIT ?`,
           )
           .all(excess);
-        for (const v of victims) {
-          this.deleteTrace(String(v.id));
-        }
+        deleteBatch(victims.map((v) => String(v.id)));
       }
     }
 
-    const afterRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM traces').get();
-    const remainingCount = Number(afterRow?.cnt ?? 0);
+    const remainingCount = this.countTraces();
     return {
       deletedCount: Math.max(0, beforeCount - remainingCount),
       remainingCount,
@@ -683,60 +743,45 @@ export class GlassboxStore {
   }
 
   listTraces(filters: TraceFilters = {}): { items: TraceSummary[]; total: number } {
-    const clauses: string[] = [];
-    const params: unknown[] = [];
+    const baseClauses: string[] = [];
+    const baseParams: unknown[] = [];
 
     if (filters.provider && filters.provider !== 'all') {
-      clauses.push('provider = ?');
-      params.push(filters.provider);
+      baseClauses.push('provider = ?');
+      baseParams.push(filters.provider);
     }
     if (filters.model) {
-      clauses.push('LOWER(model) LIKE ?');
-      params.push(`%${filters.model.toLowerCase()}%`);
+      baseClauses.push("LOWER(model) LIKE ? ESCAPE '\\'");
+      baseParams.push(`%${escapeLike(filters.model.toLowerCase())}%`);
     }
     if (filters.status && filters.status !== 'all') {
-      clauses.push('status = ?');
-      params.push(filters.status);
+      baseClauses.push('status = ?');
+      baseParams.push(filters.status);
     }
     if (filters.sessionId) {
-      clauses.push('session_id = ?');
-      params.push(filters.sessionId);
+      baseClauses.push('session_id = ?');
+      baseParams.push(filters.sessionId);
     }
     if (filters.hasWarnings) {
-      clauses.push("warnings_json != '[]'");
+      baseClauses.push("warnings_json != '[]'");
     }
     if (filters.replayedOnly) {
-      clauses.push('parent_trace_id IS NOT NULL');
+      baseClauses.push('parent_trace_id IS NOT NULL');
     }
     if (filters.starredOnly) {
-      clauses.push('starred = 1');
-    }
-    if (filters.q && filters.q.trim()) {
-      const rawQ = filters.q.trim();
-      const ftsQuery = buildSafeFtsQuery(rawQ);
-      if (this.fts5Enabled && ftsQuery) {
-        const needle = `%${rawQ.toLowerCase()}%`;
-        clauses.push(
-          '(id IN (SELECT trace_id FROM traces_fts WHERE traces_fts MATCH ?) OR LOWER(id) LIKE ? OR LOWER(model) LIKE ?)',
-        );
-        params.push(ftsQuery, needle, needle);
-      } else {
-        const needle = `%${rawQ.toLowerCase()}%`;
-        clauses.push(
-          '(LOWER(id) LIKE ? OR LOWER(model) LIKE ? OR LOWER(agent_name) LIKE ? OR LOWER(session_id) LIKE ? OR LOWER(system_prompt) LIKE ? OR LOWER(messages_json) LIKE ? OR LOWER(output_text) LIKE ? OR LOWER(tags_json) LIKE ? OR LOWER(notes) LIKE ?)',
-        );
-        params.push(needle, needle, needle, needle, needle, needle, needle, needle, needle);
-      }
+      baseClauses.push('starred = 1');
     }
 
-    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const countRow = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM traces ${whereSql}`)
-      .get(...params);
-    const total = Number(countRow?.cnt ?? 0);
-
-    const limit = Math.min(500, Math.max(1, filters.limit ?? 100));
-    const offset = Math.max(0, filters.offset ?? 0);
+    const rawLimit =
+      typeof filters.limit === 'number' && Number.isFinite(filters.limit)
+        ? filters.limit
+        : 100;
+    const rawOffset =
+      typeof filters.offset === 'number' && Number.isFinite(filters.offset)
+        ? filters.offset
+        : 0;
+    const limit = Math.min(500, Math.max(1, Math.trunc(rawLimit)));
+    const offset = Math.max(0, Math.trunc(rawOffset));
 
     const allowedSortCols: Record<string, string> = {
       started_at: 'started_at',
@@ -747,12 +792,60 @@ export class GlassboxStore {
     const sortCol = allowedSortCols[filters.sortBy ?? 'started_at'] ?? 'started_at';
     const sortDir = filters.sortDir === 'asc' ? 'ASC' : 'DESC';
 
-    const rows = this.db
-      .prepare(`SELECT * FROM traces ${whereSql} ORDER BY ${sortCol} ${sortDir} LIMIT ? OFFSET ?`)
-      .all(...params, limit, offset);
+    const runQuery = (useFts: boolean): { items: TraceSummary[]; total: number } => {
+      const clauses = [...baseClauses];
+      const params = [...baseParams];
+      const rawQ = filters.q ? filters.q.replace(/\u0000/g, '').trim() : '';
 
-    const items = rows.map((r) => this.toTraceSummary(this.mapRowToTrace(r)));
-    return { items, total };
+      if (rawQ) {
+        const needle = `%${escapeLike(rawQ.toLowerCase())}%`;
+        const ftsQuery = useFts ? buildSafeFtsQuery(rawQ) : '';
+        if (useFts && this.fts5Enabled && ftsQuery) {
+          clauses.push(
+            "(id IN (SELECT trace_id FROM traces_fts WHERE traces_fts MATCH ?) OR LOWER(id) LIKE ? ESCAPE '\\' OR LOWER(model) LIKE ? ESCAPE '\\')",
+          );
+          params.push(ftsQuery, needle, needle);
+        } else {
+          clauses.push(
+            "(LOWER(id) LIKE ? ESCAPE '\\' OR LOWER(model) LIKE ? ESCAPE '\\' OR LOWER(agent_name) LIKE ? ESCAPE '\\' OR LOWER(session_id) LIKE ? ESCAPE '\\' OR LOWER(system_prompt) LIKE ? ESCAPE '\\' OR LOWER(messages_json) LIKE ? ESCAPE '\\' OR LOWER(output_text) LIKE ? ESCAPE '\\' OR LOWER(tags_json) LIKE ? ESCAPE '\\' OR LOWER(notes) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(error_message, '')) LIKE ? ESCAPE '\\')",
+          );
+          params.push(
+            needle,
+            needle,
+            needle,
+            needle,
+            needle,
+            needle,
+            needle,
+            needle,
+            needle,
+            needle,
+          );
+        }
+      }
+
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const countRow = this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM traces ${whereSql}`)
+        .get(...params);
+      const total = Number(countRow?.cnt ?? 0);
+
+      const rows = this.db
+        .prepare(
+          `SELECT ${TRACE_SUMMARY_COLUMNS} FROM traces ${whereSql} ORDER BY ${sortCol} ${sortDir} LIMIT ? OFFSET ?`,
+        )
+        .all(...params, limit, offset);
+
+      const items = rows.map((r) => this.mapSummaryRow(r));
+      return { items, total };
+    };
+
+    try {
+      return runQuery(true);
+    } catch {
+      // Defensive fallback if SQLite FTS5 rejects an unusual token sequence
+      return runQuery(false);
+    }
   }
 
   getAllTraces(limit = 500): TraceRecord[] {
@@ -765,60 +858,121 @@ export class GlassboxStore {
   // --- Sessions & Waterfall ---
 
   listSessions(): SessionSummary[] {
-    const rows = this.db.prepare('SELECT * FROM traces ORDER BY started_at ASC').all();
-    const bySession = new Map<string, TraceRecord[]>();
+    const rows = this.db
+      .prepare(`SELECT ${SESSION_AGG_COLUMNS} FROM traces ORDER BY started_at ASC`)
+      .all();
+    const bySession = new Map<string, Array<Record<string, unknown>>>();
 
     for (const row of rows) {
-      const t = this.mapRowToTrace(row);
-      const list = bySession.get(t.sessionId) ?? [];
-      list.push(t);
-      bySession.set(t.sessionId, list);
+      const sid = String(row.session_id);
+      const list = bySession.get(sid) ?? [];
+      list.push(row);
+      bySession.set(sid, list);
     }
 
     const summaries: SessionSummary[] = [];
-    for (const [sessionId, traces] of bySession.entries()) {
-      const agents = new Set<string>();
-      const providers = new Set<Provider>();
-      const models = new Set<string>();
-      let errorCount = 0;
-      let warningCount = 0;
-      let totalTokens = 0;
-      let totalCostUsd = 0;
-      let totalDurationMs = 0;
-      let peakContextPct = 0;
-
-      for (const t of traces) {
-        agents.add(t.agentName);
-        providers.add(t.provider);
-        models.add(t.model);
-        if (t.status === 'error' || t.status === 'chaos_injected') errorCount++;
-        warningCount += t.warnings.length;
-        totalTokens += t.totalTokens;
-        totalCostUsd += t.costUsd;
-        totalDurationMs += t.durationMs;
-        if (t.contextBreakdown.utilizationPct > peakContextPct) {
-          peakContextPct = t.contextBreakdown.utilizationPct;
-        }
-      }
-
-      summaries.push({
-        sessionId,
-        agentNames: Array.from(agents),
-        providers: Array.from(providers),
-        models: Array.from(models),
-        traceCount: traces.length,
-        errorCount,
-        warningCount,
-        totalTokens,
-        totalCostUsd: Math.round(totalCostUsd * 1_000_000) / 1_000_000,
-        totalDurationMs,
-        startedAt: traces[0]!.startedAt,
-        lastActivityAt: traces[traces.length - 1]!.startedAt,
-        peakContextPct,
-      });
+    for (const [sessionId, sessionRows] of bySession.entries()) {
+      summaries.push(this.buildSessionSummaryFromProjectedRows(sessionId, sessionRows));
     }
 
     return summaries.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+  }
+
+  getSessionSummary(sessionId: string): SessionSummary | null {
+    const rows = this.db
+      .prepare(`SELECT ${SESSION_AGG_COLUMNS} FROM traces WHERE session_id = ? ORDER BY started_at ASC`)
+      .all(sessionId);
+    if (rows.length === 0) return null;
+    return this.buildSessionSummaryFromProjectedRows(sessionId, rows);
+  }
+
+  private buildSessionSummaryFromProjectedRows(
+    sessionId: string,
+    rows: Array<Record<string, unknown>>,
+  ): SessionSummary {
+    const agents = new Set<string>();
+    const providers = new Set<Provider>();
+    const models = new Set<string>();
+    let errorCount = 0;
+    let warningCount = 0;
+    let totalTokens = 0;
+    let totalCostUsd = 0;
+    let totalDurationMs = 0;
+    let peakContextPct = 0;
+
+    for (const row of rows) {
+      agents.add(String(row.agent_name));
+      providers.add(String(row.provider) as Provider);
+      models.add(String(row.model));
+      const st = String(row.status);
+      if (st === 'error' || st === 'chaos_injected') errorCount++;
+      const warnings = safeJson<Array<unknown>>(row.warnings_json, []);
+      warningCount += warnings.length;
+      totalTokens += Number(row.total_tokens ?? 0);
+      totalCostUsd += Number(row.cost_usd ?? 0);
+      totalDurationMs += Number(row.duration_ms ?? 0);
+      const ctx = safeJson<{ utilizationPct?: number }>(row.context_breakdown_json, {});
+      const util = Number(ctx.utilizationPct ?? 0);
+      if (util > peakContextPct) peakContextPct = util;
+    }
+
+    return {
+      sessionId,
+      agentNames: Array.from(agents),
+      providers: Array.from(providers),
+      models: Array.from(models),
+      traceCount: rows.length,
+      errorCount,
+      warningCount,
+      totalTokens,
+      totalCostUsd: Math.round(totalCostUsd * 1_000_000) / 1_000_000,
+      totalDurationMs,
+      startedAt: String(rows[0]!.started_at),
+      lastActivityAt: String(rows[rows.length - 1]!.started_at),
+      peakContextPct,
+    };
+  }
+
+  private buildSessionSummaryFromTraces(sessionId: string, traces: TraceRecord[]): SessionSummary {
+    const agents = new Set<string>();
+    const providers = new Set<Provider>();
+    const models = new Set<string>();
+    let errorCount = 0;
+    let warningCount = 0;
+    let totalTokens = 0;
+    let totalCostUsd = 0;
+    let totalDurationMs = 0;
+    let peakContextPct = 0;
+
+    for (const t of traces) {
+      agents.add(t.agentName);
+      providers.add(t.provider);
+      models.add(t.model);
+      if (t.status === 'error' || t.status === 'chaos_injected') errorCount++;
+      warningCount += t.warnings.length;
+      totalTokens += t.totalTokens;
+      totalCostUsd += t.costUsd;
+      totalDurationMs += t.durationMs;
+      if (t.contextBreakdown.utilizationPct > peakContextPct) {
+        peakContextPct = t.contextBreakdown.utilizationPct;
+      }
+    }
+
+    return {
+      sessionId,
+      agentNames: Array.from(agents),
+      providers: Array.from(providers),
+      models: Array.from(models),
+      traceCount: traces.length,
+      errorCount,
+      warningCount,
+      totalTokens,
+      totalCostUsd: Math.round(totalCostUsd * 1_000_000) / 1_000_000,
+      totalDurationMs,
+      startedAt: traces[0]!.startedAt,
+      lastActivityAt: traces[traces.length - 1]!.startedAt,
+      peakContextPct,
+    };
   }
 
   getSessionWaterfall(sessionId: string): SessionWaterfall | null {
@@ -858,7 +1012,7 @@ export class GlassboxStore {
       };
     });
 
-    const summary = this.listSessions().find((s) => s.sessionId === sessionId)!;
+    const summary = this.buildSessionSummaryFromTraces(sessionId, traces);
     const cacheHealth = analyzeSessionCacheHealth(traces);
     return { session: summary, spans, cacheHealth };
   }
@@ -866,7 +1020,9 @@ export class GlassboxStore {
   // --- Analytics ---
 
   getAnalytics(): AnalyticsSummary {
-    const traces = this.getAllTraces(2000);
+    const rows = this.db
+      .prepare(`SELECT ${ANALYTICS_COLUMNS} FROM traces ORDER BY started_at DESC LIMIT ?`)
+      .all(5000);
     const sessions = this.listSessions();
 
     let totalCostUsd = 0;
@@ -900,26 +1056,41 @@ export class GlassboxStore {
 
     const warningMap = new Map<DiagnosticCode, number>();
 
-    for (const t of traces) {
-      totalCostUsd += t.costUsd;
-      totalInputTokens += t.inputTokens;
-      totalOutputTokens += t.outputTokens;
-      totalCachedTokens += t.cachedTokens;
-      totalRedactions += t.redactionCount;
-      durations.push(t.durationMs);
-      if (t.ttftMs !== null) ttfts.push(t.ttftMs);
+    for (const row of rows) {
+      const provider = String(row.provider) as Provider;
+      const model = String(row.model);
+      const status = String(row.status);
+      const cacheHit = Boolean(row.cache_hit);
+      const startedAt = String(row.started_at);
+      const durationMs = Number(row.duration_ms ?? 0);
+      const ttftMs =
+        row.ttft_ms === null || row.ttft_ms === undefined ? null : Number(row.ttft_ms);
+      const inputTokens = Number(row.input_tokens ?? 0);
+      const outputTokens = Number(row.output_tokens ?? 0);
+      const cachedTokens = Number(row.cached_tokens ?? 0);
+      const totalTokens = Number(row.total_tokens ?? 0);
+      const costUsd = Number(row.cost_usd ?? 0);
+      const redactionCount = Number(row.redaction_count ?? 0);
+      const warnings = safeJson<Array<{ code: DiagnosticCode }>>(row.warnings_json, []);
 
-      if (t.status === 'error' || t.status === 'chaos_injected') errorCount++;
-      if (t.cacheHit) {
+      totalCostUsd += costUsd;
+      totalInputTokens += inputTokens;
+      totalOutputTokens += outputTokens;
+      totalCachedTokens += cachedTokens;
+      totalRedactions += redactionCount;
+      durations.push(durationMs);
+      if (ttftMs !== null) ttfts.push(ttftMs);
+
+      if (status === 'error' || status === 'chaos_injected') errorCount++;
+      if (cacheHit) {
         cacheHits++;
-        // Estimate saved cost based on typical $0.002/1k average if zeroed
-        savedCostUsd += Math.max(0.0005, (t.totalTokens / 1_000_000) * 1.5);
+        savedCostUsd += Math.max(0.0005, (totalTokens / 1_000_000) * 1.5);
       }
 
-      const mKey = `${t.provider}::${t.model}`;
+      const mKey = `${provider}::${model}`;
       const m = modelMap.get(mKey) ?? {
-        model: t.model,
-        provider: t.provider,
+        model,
+        provider,
         traces: 0,
         costUsd: 0,
         inputTokens: 0,
@@ -927,27 +1098,27 @@ export class GlassboxStore {
         totalDurationMs: 0,
       };
       m.traces++;
-      m.costUsd += t.costUsd;
-      m.inputTokens += t.inputTokens;
-      m.outputTokens += t.outputTokens;
-      m.totalDurationMs += t.durationMs;
+      m.costUsd += costUsd;
+      m.inputTokens += inputTokens;
+      m.outputTokens += outputTokens;
+      m.totalDurationMs += durationMs;
       modelMap.set(mKey, m);
 
-      const bucket = t.startedAt.slice(0, 13) + ':00';
+      const bucket = startedAt.slice(0, 13) + ':00';
       const h = hourMap.get(bucket) ?? { bucket, traces: 0, costUsd: 0, errors: 0, tokens: 0 };
       h.traces++;
-      h.costUsd += t.costUsd;
-      if (t.status === 'error' || t.status === 'chaos_injected') h.errors++;
-      h.tokens += t.totalTokens;
+      h.costUsd += costUsd;
+      if (status === 'error' || status === 'chaos_injected') h.errors++;
+      h.tokens += totalTokens;
       hourMap.set(bucket, h);
 
-      for (const w of t.warnings) {
+      for (const w of warnings) {
         warningMap.set(w.code, (warningMap.get(w.code) ?? 0) + 1);
       }
     }
 
     durations.sort((a, b) => a - b);
-    const totalTraces = traces.length;
+    const totalTraces = rows.length;
     const avgDurationMs =
       totalTraces > 0
         ? Math.round(durations.reduce((acc, d) => acc + d, 0) / totalTraces)
@@ -1329,20 +1500,31 @@ export class GlassboxStore {
     alerts?: GuardrailAlert[];
     prompts?: PromptTemplate[];
   }): void {
-    for (const trace of data.traces) {
-      this.insertTrace(trace);
-    }
-    for (const cassette of data.cassettes) {
-      this.upsertCassette(cassette);
-    }
-    for (const suite of data.suites) {
-      this.upsertEvalSuite(suite);
-    }
-    for (const alert of data.alerts ?? []) {
-      this.insertAlert(alert);
-    }
-    for (const prompt of data.prompts ?? []) {
-      this.upsertPrompt(prompt);
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const trace of data.traces) {
+        this.insertTrace(trace);
+      }
+      for (const cassette of data.cassettes) {
+        this.upsertCassette(cassette);
+      }
+      for (const suite of data.suites) {
+        this.upsertEvalSuite(suite);
+      }
+      for (const alert of data.alerts ?? []) {
+        this.insertAlert(alert);
+      }
+      for (const prompt of data.prompts ?? []) {
+        this.upsertPrompt(prompt);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
     }
   }
 
@@ -1371,6 +1553,7 @@ export class GlassboxStore {
       inputTokens: Number(row.input_tokens),
       outputTokens: Number(row.output_tokens),
       cachedTokens: Number(row.cached_tokens),
+      cacheCreationTokens: Number(row.cache_creation_tokens ?? 0),
       totalTokens: Number(row.total_tokens),
       costUsd: Number(row.cost_usd),
       temperature:
@@ -1426,7 +1609,7 @@ export class GlassboxStore {
     };
   }
 
-  private toTraceSummary(trace: TraceRecord): TraceSummary {
+  public toTraceSummary(trace: TraceRecord): TraceSummary {
     const severities: DiagnosticSeverity[] = trace.warnings.map((w) => w.severity);
     const highestSeverity: DiagnosticSeverity | null = severities.includes('critical')
       ? 'critical'
@@ -1472,6 +1655,70 @@ export class GlassboxStore {
     };
   }
 
+  private mapSummaryRow(row: Record<string, unknown>): TraceSummary {
+    const warnings = safeJson<Array<{ severity: DiagnosticSeverity }>>(row.warnings_json, []);
+    const severities = warnings.map((w) => w.severity);
+    const highestSeverity: DiagnosticSeverity | null = severities.includes('critical')
+      ? 'critical'
+      : severities.includes('warn')
+        ? 'warn'
+        : severities.includes('info')
+          ? 'info'
+          : null;
+
+    const messages = safeJson<Array<{ role: string; content: string }>>(row.messages_json, []);
+    const systemPrompt = String(row.system_prompt ?? '');
+    const endpoint = String(row.endpoint);
+    let previewInput = (systemPrompt || endpoint).slice(0, 120);
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m && m.role === 'user' && typeof m.content === 'string' && m.content.trim()) {
+        previewInput = m.content.trim().slice(0, 120);
+        break;
+      }
+    }
+
+    const outputText = String(row.output_text ?? '');
+    const outputToolCalls = safeJson<Array<{ name: string }>>(row.output_tool_calls_json, []);
+    const errorMessage = row.error_message ? String(row.error_message) : '';
+    const previewOutput = (
+      outputText ||
+      (outputToolCalls.length > 0
+        ? `[tool_call] ${outputToolCalls.map((tc) => tc.name).join(', ')}`
+        : errorMessage)
+    ).slice(0, 120);
+
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      parentTraceId: row.parent_trace_id ? String(row.parent_trace_id) : null,
+      agentName: String(row.agent_name),
+      provider: String(row.provider) as Provider,
+      model: String(row.model),
+      endpoint,
+      status: String(row.status) as TraceStatus,
+      httpStatus: Number(row.http_status),
+      streamed: Boolean(row.streamed),
+      cacheHit: Boolean(row.cache_hit),
+      chaosInjected: Boolean(row.chaos_injected),
+      startedAt: String(row.started_at),
+      durationMs: Number(row.duration_ms),
+      ttftMs: row.ttft_ms === null || row.ttft_ms === undefined ? null : Number(row.ttft_ms),
+      tps: row.tps === null || row.tps === undefined ? null : Number(row.tps),
+      inputTokens: Number(row.input_tokens),
+      outputTokens: Number(row.output_tokens),
+      totalTokens: Number(row.total_tokens),
+      costUsd: Number(row.cost_usd),
+      warningCount: warnings.length,
+      highestSeverity,
+      redactionCount: Number(row.redaction_count ?? 0),
+      tags: safeJson(row.tags_json, []),
+      starred: Boolean(row.starred),
+      previewInput,
+      previewOutput,
+    };
+  }
+
   private mapRowToPrompt(row: Record<string, unknown>): PromptTemplate {
     return {
       id: String(row.id),
@@ -1497,9 +1744,14 @@ export class GlassboxStore {
 }
 
 function buildSafeFtsQuery(raw: string): string {
-  const tokens = raw
+  // Strip NUL bytes & control chars; replace FTS5 syntax punctuation with spaces so
+  // tokens like `routed:alias` or `error(500)` split cleanly instead of concatenating.
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/["'*()[\]{}:^~]/g, ' ');
+  const tokens = cleaned
     .split(/\s+/)
-    .map((t) => t.replace(/["'*()[\]{}:^~]/g, '').trim())
+    .map((t) => t.trim())
     .filter((t) => t.length >= 2);
   if (tokens.length === 0) return '';
   return tokens.map((t) => `"${t}"*`).join(' ');

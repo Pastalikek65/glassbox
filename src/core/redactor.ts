@@ -72,6 +72,11 @@ const REDACTION_RULES: RuleDef[] = [
   },
   {
     id: 'bearer_token',
+    pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g,
+    replace: () => '[REDACTED:GOOGLE_API_KEY]',
+  },
+  {
+    id: 'bearer_token',
     pattern: /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/gi,
     replace: () => 'Bearer [REDACTED:TOKEN]',
   },
@@ -141,10 +146,12 @@ export function redactJson<T>(
 
   function walk(node: unknown, keyName?: string): unknown {
     if (typeof node === 'string') {
-      // Mask sensitive HTTP authorization / x-api-key header strings explicitly
+      // Mask sensitive HTTP authorization / API key / cookie header strings explicitly
       if (
         keyName &&
-        /^(authorization|x-api-key|x-goog-api-key|api-key)$/i.test(keyName) &&
+        /^(authorization|proxy-authorization|x-api-key|x-goog-api-key|api-key|x-glassbox-token|x-auth-token|cookie|set-cookie|x-amz-security-token)$/i.test(
+          keyName,
+        ) &&
         node.trim().length > 8 &&
         !node.includes('[REDACTED:')
       ) {
@@ -165,11 +172,15 @@ export function redactJson<T>(
     if (node !== null && typeof node === 'object') {
       if (seen.has(node)) return '[Circular]';
       seen.add(node);
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-        out[k] = walk(v, k);
+      try {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+          out[k] = walk(v, k);
+        }
+        return out;
+      } finally {
+        seen.delete(node);
       }
-      return out;
     }
 
     return node;

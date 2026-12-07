@@ -14,8 +14,21 @@ interface ActiveEntry {
   timer: ReturnType<typeof setTimeout>;
 }
 
+export class BreakpointQueueFullError extends Error {
+  public readonly statusCode = 503;
+  constructor(maxActive: number) {
+    super(`Glassbox breakpoint queue is full (max ${maxActive} pending requests).`);
+    this.name = 'BreakpointQueueFullError';
+  }
+}
+
 export class BreakpointManager {
   private readonly active = new Map<string, ActiveEntry>();
+  private readonly maxActive: number;
+
+  constructor(maxActive = 100) {
+    this.maxActive = Math.max(1, maxActive);
+  }
 
   matchRule(
     config: BreakpointConfig,
@@ -78,6 +91,10 @@ export class BreakpointManager {
     requestBody: unknown;
     timeoutSec: number;
   }): { pending: PendingBreakpoint; wait: Promise<BreakpointResolution> } {
+    if (this.active.size >= this.maxActive) {
+      throw new BreakpointQueueFullError(this.maxActive);
+    }
+
     const id = `bp_${randomUUID().slice(0, 12)}`;
     const nowMs = Date.now();
     const safeTimeoutMs = Math.max(5, Math.min(600, input.timeoutSec || 120)) * 1000;
@@ -103,7 +120,12 @@ export class BreakpointManager {
       const timer = setTimeout(() => {
         if (this.active.has(id)) {
           this.active.delete(id);
-          resolve({ action: 'resume' });
+          // Default to abort on timeout so abandoned/timed-out requests never spend upstream API budget
+          resolve({
+            action: 'abort',
+            abortStatusCode: 408,
+            abortMessage: 'Glassbox breakpoint timed out waiting for developer action.',
+          });
         }
       }, safeTimeoutMs);
       if (typeof timer.unref === 'function') {
@@ -134,11 +156,31 @@ export class BreakpointManager {
     return entry.pending;
   }
 
+  /**
+   * Cancels a pending breakpoint when the caller disconnects before resolution,
+   * freeing memory and timers immediately.
+   */
+  abortIfPending(
+    id: string,
+    abortMessage = 'Client disconnected while paused at Glassbox Breakpoint.',
+  ): boolean {
+    const entry = this.active.get(id);
+    if (!entry) return false;
+    clearTimeout(entry.timer);
+    this.active.delete(id);
+    entry.resolve({ action: 'abort', abortStatusCode: 499, abortMessage });
+    return true;
+  }
+
   cancelAll(): void {
     for (const [id, entry] of this.active.entries()) {
       clearTimeout(entry.timer);
       this.active.delete(id);
-      entry.resolve({ action: 'resume' });
+      entry.resolve({
+        action: 'abort',
+        abortStatusCode: 503,
+        abortMessage: 'Glassbox server shutting down.',
+      });
     }
   }
 }
