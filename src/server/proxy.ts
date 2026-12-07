@@ -4,6 +4,7 @@ import zlib from 'node:zlib';
 import {
   analyzePromptCacheBreak,
   buildCacheBreakWarning,
+  lintAnthropicCacheControl,
 } from '../core/cache-analyzer.js';
 import { evaluateChaos } from '../core/chaos.js';
 import {
@@ -62,12 +63,15 @@ export class PayloadTooLargeError extends Error {
 }
 
 export function isProxyPath(pathname: string): boolean {
+  const lower = pathname.toLowerCase();
   return (
     pathname.startsWith('/v1/chat/completions') ||
     pathname.startsWith('/v1/responses') ||
     pathname.startsWith('/v1/embeddings') ||
     pathname.startsWith('/v1/messages') ||
     pathname.startsWith('/v1beta/') ||
+    pathname.startsWith('/openai/deployments/') ||
+    /^\/model\/[^/].*\/converse(?:-stream)?$/i.test(lower) ||
     pathname.startsWith('/mcp') ||
     pathname.startsWith('/proxy/')
   );
@@ -207,6 +211,13 @@ function resolveUpstreamTarget(
     baseUrl = settings.upstreams.ollama;
   } else if (provider === 'mcp') {
     baseUrl = settings.upstreams.mcp || 'http://127.0.0.1:3000';
+  } else if (provider === 'azure') {
+    baseUrl = settings.upstreams.azure || process.env.AZURE_OPENAI_ENDPOINT || '';
+  } else if (provider === 'bedrock') {
+    baseUrl =
+      settings.upstreams.bedrock ||
+      process.env.AWS_BEDROCK_ENDPOINT ||
+      `https://bedrock-runtime.${process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1'}.amazonaws.com`;
   }
 
   const cleanBase = baseUrl.replace(/\/+$/, '');
@@ -552,7 +563,11 @@ export async function handleProxyRequest(
     store.insertAlert(blockAlert);
     bus.emit('alert', blockAlert);
     if (settings.guardrails.webhookUrl) {
-      void dispatchAlertWebhook(settings.guardrails.webhookUrl, blockAlert);
+      void dispatchAlertWebhook(
+        settings.guardrails.webhookUrl,
+        blockAlert,
+        settings.security.allowPrivateUpstreams,
+      );
     }
 
     res.writeHead(402, {
@@ -566,13 +581,14 @@ export async function handleProxyRequest(
 
   let bodyRewritten = false;
 
-  // 0c. Interactive In-Flight Breakpoints
+  // 0c. Interactive In-Flight Breakpoints (Request Phase)
   if (breakpoints) {
     const matchedRule = breakpoints.matchRule(settings.breakpoints, {
       provider,
       model: parsedReq.model,
       agentName,
       tools: parsedReq.tools,
+      phase: 'request',
     });
     if (matchedRule) {
       let pauseHandle: ReturnType<BreakpointManager['pauseRequest']>;
@@ -1405,7 +1421,7 @@ export async function handleProxyRequest(
     }
 
     // Non-streaming response (binary-safe buffer handling)
-    const resBuf = Buffer.from(await upstreamRes.arrayBuffer());
+    let resBuf = Buffer.from(await upstreamRes.arrayBuffer());
     const textLike = isTextContentType(contentType);
     const resText = textLike ? resBuf.toString('utf8') : '';
     let resJson: unknown = textLike
@@ -1419,8 +1435,8 @@ export async function handleProxyRequest(
       }
     }
 
-    const durationMs = Math.max(1, Date.now() - startedMs);
-    const parsedRes = textLike
+    let finalHttpStatus = upstreamRes.status;
+    let parsedRes = textLike
       ? parseProviderResponse(finalProvider, resJson, false)
       : {
           outputText: '',
@@ -1431,8 +1447,218 @@ export async function handleProxyRequest(
           cachedTokens: 0,
           errorMessage: upstreamRes.status >= 400 ? `HTTP ${upstreamRes.status}` : null,
         };
+
+    // 4b. Response-Side In-Flight Breakpoints (non-streaming responses)
+    if (breakpoints && textLike) {
+      const bpConfig = store.getSettings().breakpoints;
+      const matchTools =
+        parsedRes.outputToolCalls.length > 0
+          ? [
+              ...parsedReq.tools,
+              ...parsedRes.outputToolCalls.map((tc) => ({ name: tc.name })),
+            ]
+          : parsedReq.tools;
+      const matchedResRule = breakpoints.matchRule(bpConfig, {
+        provider: finalProvider,
+        model: parsedRes.model ?? finalModel,
+        agentName,
+        tools: matchTools,
+        phase: 'response',
+      });
+
+      if (matchedResRule) {
+        let pauseHandle: ReturnType<BreakpointManager['pauseResponse']>;
+        try {
+          pauseHandle = breakpoints.pauseResponse({
+            traceId,
+            rule: matchedResRule,
+            sessionId,
+            agentName,
+            provider: finalProvider,
+            model: parsedRes.model ?? finalModel,
+            endpoint: finalPathname,
+            method,
+            headers,
+            requestBody: activeBody,
+            responseStatusCode: upstreamRes.status,
+            responseBody: resJson,
+            timeoutSec: bpConfig.timeoutSec,
+          });
+        } catch (err) {
+          if (err instanceof BreakpointQueueFullError) {
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(503, { 'content-type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  error: { message: err.message, type: 'breakpoint_queue_full' },
+                }),
+              );
+            }
+            return;
+          }
+          throw err;
+        }
+
+        const { pending, wait } = pauseHandle;
+        const onResClientDrop = () => {
+          if (!res.writableEnded) {
+            breakpoints.abortIfPending(pending.id);
+          }
+        };
+        res.once('close', onResClientDrop);
+        if (res.destroyed || res.writableEnded) {
+          breakpoints.abortIfPending(pending.id);
+        }
+
+        bus.emit('breakpoint_paused', pending);
+        const resolution = await wait;
+        res.off('close', onResClientDrop);
+        bus.emit('breakpoint_resolved', { id: pending.id, action: resolution.action });
+
+        if (resolution.action === 'abort') {
+          const statusCode = resolution.abortStatusCode ?? 499;
+          const msg =
+            resolution.abortMessage || 'Aborted by developer at Glassbox Response Breakpoint.';
+          const errBody = { error: { message: msg, type: 'breakpoint_response_aborted' } };
+          const trace = finalizeTrace({
+            traceId,
+            sessionId,
+            parentTraceId,
+            agentName,
+            provider: finalProvider,
+            model: parsedRes.model ?? finalModel,
+            endpoint: finalPathname,
+            method,
+            status: 'error',
+            httpStatus: statusCode,
+            streamed: false,
+            cacheHit: false,
+            chaosInjected: false,
+            startedAt,
+            durationMs: Math.max(1, Date.now() - startedMs),
+            ttftMs: null,
+            parsedReq,
+            parsedRes: {
+              ...parsedRes,
+              outputText: '',
+              outputThinking: '',
+              outputToolCalls: [],
+              errorMessage: msg,
+            },
+            tags: [...tags, 'breakpoint-response-aborted'],
+            headers,
+            requestBody: activeBody,
+            responseBody: errBody,
+            settings,
+          });
+          persistTraceAndGuardrails(store, bus, trace, settings);
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(statusCode, {
+              'content-type': 'application/json',
+              'x-glassbox-trace-id': trace.id,
+              'x-glassbox-breakpoint': 'response-aborted',
+            });
+            res.end(JSON.stringify(errBody));
+          }
+          return;
+        }
+
+        if (resolution.action === 'mock') {
+          const mockStatus = resolution.mockStatusCode ?? 200;
+          const mockBody =
+            resolution.mockBody !== undefined
+              ? resolution.mockBody
+              : {
+                  id: `mock_${traceId}`,
+                  object: 'chat.completion',
+                  model: parsedRes.model ?? finalModel,
+                  choices: [
+                    {
+                      index: 0,
+                      message: {
+                        role: 'assistant',
+                        content: '[Response Mocked at Glassbox Breakpoint]',
+                      },
+                      finish_reason: 'stop',
+                    },
+                  ],
+                  usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 },
+                };
+          const mockParsedRes = parseProviderResponse(finalProvider, mockBody, false);
+          const trace = finalizeTrace({
+            traceId,
+            sessionId,
+            parentTraceId,
+            agentName,
+            provider: finalProvider,
+            model: mockParsedRes.model ?? finalModel,
+            endpoint: finalPathname,
+            method,
+            status: mockStatus >= 400 || mockParsedRes.errorMessage ? 'error' : 'ok',
+            httpStatus: mockStatus,
+            streamed: false,
+            cacheHit: false,
+            chaosInjected: false,
+            startedAt,
+            durationMs: Math.max(1, Date.now() - startedMs),
+            ttftMs: null,
+            parsedReq,
+            parsedRes: mockParsedRes,
+            tags: [...tags, 'breakpoint-response-mocked'],
+            headers,
+            requestBody: activeBody,
+            responseBody: mockBody,
+            settings,
+          });
+          persistTraceAndGuardrails(store, bus, trace, settings);
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(mockStatus, {
+              'content-type': 'application/json',
+              'x-glassbox-trace-id': trace.id,
+              'x-glassbox-breakpoint': 'response-mocked',
+            });
+            res.end(JSON.stringify(mockBody));
+          }
+          return;
+        }
+
+        // action === 'resume' (optionally with mutated response body / status)
+        const hasModifiedStatus =
+          typeof resolution.modifiedStatusCode === 'number' &&
+          Number.isFinite(resolution.modifiedStatusCode);
+        const nextStatus = hasModifiedStatus
+          ? Math.trunc(resolution.modifiedStatusCode!)
+          : upstreamRes.status;
+
+        if (resolution.modifiedBody !== undefined) {
+          resJson = resolution.modifiedBody;
+          resBuf = Buffer.from(
+            typeof resJson === 'string' && !contentType.toLowerCase().includes('json')
+              ? resJson
+              : JSON.stringify(resJson),
+            'utf8',
+          );
+          if (typeof resJson !== 'string') {
+            responseHeadersOut['content-type'] = 'application/json; charset=utf-8';
+          }
+          finalHttpStatus = nextStatus;
+          parsedRes = parseProviderResponse(finalProvider, resJson, false);
+          responseHeadersOut['x-glassbox-breakpoint'] = 'response-edited';
+          tags.push('breakpoint-response-edited');
+        } else if (hasModifiedStatus && nextStatus !== upstreamRes.status) {
+          finalHttpStatus = nextStatus;
+          responseHeadersOut['x-glassbox-breakpoint'] = 'response-edited';
+          tags.push('breakpoint-response-edited');
+        } else {
+          responseHeadersOut['x-glassbox-breakpoint'] = 'response-resumed';
+          tags.push('breakpoint-response-resumed');
+        }
+      }
+    }
+
+    const durationMs = Math.max(1, Date.now() - startedMs);
     const status: TraceStatus =
-      upstreamRes.status >= 400 || parsedRes.errorMessage ? 'error' : 'ok';
+      finalHttpStatus >= 400 || parsedRes.errorMessage ? 'error' : 'ok';
 
     const trace = finalizeTrace({
       traceId,
@@ -1444,7 +1670,7 @@ export async function handleProxyRequest(
       endpoint: finalPathname,
       method,
       status,
-      httpStatus: upstreamRes.status,
+      httpStatus: finalHttpStatus,
       streamed: false,
       cacheHit: false,
       chaosInjected: false,
@@ -1462,14 +1688,14 @@ export async function handleProxyRequest(
 
     persistTraceAndGuardrails(store, bus, trace, settings);
 
-    if (settings.proxyMode === 'record' && upstreamRes.status < 400 && textLike) {
+    if (settings.proxyMode === 'record' && finalHttpStatus < 400 && textLike) {
       saveCassette(store, {
         cacheKey: finalCassetteKey,
         provider: finalProvider,
         model: trace.model,
         endpoint: finalPathname,
         streamed: false,
-        httpStatus: upstreamRes.status,
+        httpStatus: finalHttpStatus,
         responseHeaders: responseHeadersOut,
         responseBody: resJson,
         sseChunks: null,
@@ -1479,7 +1705,7 @@ export async function handleProxyRequest(
     }
 
     if (!res.writableEnded && !res.destroyed) {
-      res.writeHead(upstreamRes.status, responseHeadersOut);
+      res.writeHead(finalHttpStatus, responseHeadersOut);
       res.end(resBuf);
     }
   } catch (err) {
@@ -1570,9 +1796,20 @@ export function finalizeTrace(input: {
 }): TraceRecord {
   const redactionCfg = input.settings.redaction;
 
-  // Scrub auth/API-key headers separately so standard Authorization/x-api-key headers
+  // Scrub auth/API-key headers separately so standard Authorization/x-api-key/api-key headers
   // are always redacted from storage WITHOUT inflating payload redactionCount or PII_LEAK alerts.
   const headersRedacted = redactJson(input.headers, redactionCfg);
+  const scrubbedHeaders: Record<string, string> = { ...headersRedacted.redacted };
+  for (const [k, v] of Object.entries(scrubbedHeaders)) {
+    if (
+      k.toLowerCase() === 'api-key' &&
+      typeof v === 'string' &&
+      v.trim().length > 0 &&
+      !v.includes('[REDACTED:')
+    ) {
+      scrubbedHeaders[k] = '[REDACTED:HEADER_SECRET]';
+    }
+  }
 
   const reqPayloadRedacted = redactJson(
     {
@@ -1658,6 +1895,23 @@ export function finalizeTrace(input: {
     redactionCount,
   });
 
+  const warnings = [...analysis.warnings];
+  if (
+    input.provider === 'anthropic' &&
+    input.requestBody &&
+    typeof input.requestBody === 'object' &&
+    !Array.isArray(input.requestBody)
+  ) {
+    const cacheControlWarnings = lintAnthropicCacheControl(
+      input.requestBody,
+      analysis.breakdown.totalInputTokens,
+      input.model,
+    );
+    if (cacheControlWarnings.length > 0) {
+      warnings.push(...cacheControlWarnings);
+    }
+  }
+
   const genMs = Math.max(40, input.durationMs - (input.ttftMs ?? 0));
   const tps =
     outputTokens > 0 ? Math.round((outputTokens / (genMs / 1000)) * 10) / 10 : null;
@@ -1695,13 +1949,13 @@ export function finalizeTrace(input: {
     outputThinking: resPayloadRedacted.redacted.outputThinking,
     outputToolCalls: resPayloadRedacted.redacted.outputToolCalls,
     contextBreakdown: analysis.breakdown,
-    warnings: analysis.warnings,
+    warnings,
     redactionCount,
     redactedCategories,
     tags: Array.from(new Set(input.tags)),
     starred: false,
     notes: '',
-    requestHeaders: headersRedacted.redacted,
+    requestHeaders: scrubbedHeaders,
     requestBody: rawReqBodyRedacted.redacted,
     responseBody: rawResBodyRedacted.redacted,
     errorMessage: resPayloadRedacted.redacted.errorMessage,
@@ -1745,7 +1999,11 @@ export function persistTraceAndGuardrails(
     store.insertAlert(alert);
     bus.emit('alert', alert);
     if (settings.guardrails.webhookUrl) {
-      void dispatchAlertWebhook(settings.guardrails.webhookUrl, alert);
+      void dispatchAlertWebhook(
+        settings.guardrails.webhookUrl,
+        alert,
+        settings.security.allowPrivateUpstreams,
+      );
     }
   }
 }

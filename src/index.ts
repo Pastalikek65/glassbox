@@ -16,5 +16,6 @@ export * from './core/cache-analyzer.js';
 export * from './core/otlp-ingest.js';
 export * from './core/parsers/index.js';
 export { GlassboxStore, DEFAULT_SETTINGS } from './db/store.js';
-export { BreakpointManager } from './server/breakpoints.js';
+export { BreakpointManager, BreakpointQueueFullError } from './server/breakpoints.js';
+export { isProxyPath } from './server/proxy.js';
 export { startServer, type StartServerOptions, type GlassboxServerInstance } from './server/index.js';

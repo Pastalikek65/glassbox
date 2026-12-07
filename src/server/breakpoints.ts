@@ -37,18 +37,27 @@ export class BreakpointManager {
       model: string;
       agentName: string;
       tools: ToolDefinition[];
+      phase?: 'request' | 'response';
     },
   ): BreakpointRule | null {
     if (!config.enabled || !Array.isArray(config.rules) || config.rules.length === 0) {
       return null;
     }
 
+    const targetPhase = ctx.phase ?? 'request';
     const modelLower = (ctx.model || '').toLowerCase();
     const agentLower = (ctx.agentName || '').toLowerCase();
     const toolNames = ctx.tools.map((t) => t.name.toLowerCase());
 
     for (const rule of config.rules) {
       if (!rule.enabled) continue;
+      const rulePhase = rule.phase ?? 'request';
+      if (targetPhase === 'request' && rulePhase !== 'request' && rulePhase !== 'both') {
+        continue;
+      }
+      if (targetPhase === 'response' && rulePhase !== 'response' && rulePhase !== 'both') {
+        continue;
+      }
       if (rule.provider && rule.provider !== 'all' && rule.provider !== ctx.provider) {
         continue;
       }
@@ -78,9 +87,10 @@ export class BreakpointManager {
     return null;
   }
 
-  pauseRequest(input: {
+  private createPausedEntry(input: {
     traceId: string;
     rule: BreakpointRule;
+    phase: 'request' | 'response';
     sessionId: string;
     agentName: string;
     provider: Provider;
@@ -89,6 +99,8 @@ export class BreakpointManager {
     method: string;
     headers: Record<string, string>;
     requestBody: unknown;
+    responseStatusCode?: number;
+    responseBody?: unknown;
     timeoutSec: number;
   }): { pending: PendingBreakpoint; wait: Promise<BreakpointResolution> } {
     if (this.active.size >= this.maxActive) {
@@ -104,6 +116,7 @@ export class BreakpointManager {
       traceId: input.traceId,
       ruleId: input.rule.id,
       ruleName: input.rule.name,
+      phase: input.phase,
       sessionId: input.sessionId,
       agentName: input.agentName,
       provider: input.provider,
@@ -112,6 +125,10 @@ export class BreakpointManager {
       method: input.method,
       headers: input.headers,
       requestBody: input.requestBody,
+      ...(input.responseStatusCode !== undefined
+        ? { responseStatusCode: input.responseStatusCode }
+        : {}),
+      ...(input.responseBody !== undefined ? { responseBody: input.responseBody } : {}),
       createdAt: new Date(nowMs).toISOString(),
       expiresAt: new Date(nowMs + safeTimeoutMs).toISOString(),
     };
@@ -135,6 +152,49 @@ export class BreakpointManager {
     });
 
     return { pending, wait };
+  }
+
+  pauseRequest(input: {
+    traceId: string;
+    rule: BreakpointRule;
+    phase?: 'request' | 'response';
+    sessionId: string;
+    agentName: string;
+    provider: Provider;
+    model: string;
+    endpoint: string;
+    method: string;
+    headers: Record<string, string>;
+    requestBody: unknown;
+    responseStatusCode?: number;
+    responseBody?: unknown;
+    timeoutSec: number;
+  }): { pending: PendingBreakpoint; wait: Promise<BreakpointResolution> } {
+    return this.createPausedEntry({
+      ...input,
+      phase: input.phase ?? 'request',
+    });
+  }
+
+  pauseResponse(input: {
+    traceId: string;
+    rule: BreakpointRule;
+    sessionId: string;
+    agentName: string;
+    provider: Provider;
+    model: string;
+    endpoint: string;
+    method: string;
+    headers: Record<string, string>;
+    requestBody: unknown;
+    responseStatusCode: number;
+    responseBody: unknown;
+    timeoutSec: number;
+  }): { pending: PendingBreakpoint; wait: Promise<BreakpointResolution> } {
+    return this.createPausedEntry({
+      ...input,
+      phase: 'response',
+    });
   }
 
   listPending(): PendingBreakpoint[] {

@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { computeLineDiff } from '../core/diff.js';
 import { evaluateAssertion, evaluateSuiteAgainstTraces } from '../core/evaluator.js';
 import {
+  exportTracesToHar,
   exportTracesToHtml,
   exportTracesToJsonl,
   exportTracesToMarkdown,
@@ -23,6 +24,7 @@ import { createDemoSeedData } from '../core/seed.js';
 import { estimateTokens } from '../core/tokenizer.js';
 import type {
   BreakpointResolution,
+  CassetteRecord,
   EvalMatrixCell,
   EvalMatrixResult,
   EvalMatrixTarget,
@@ -354,18 +356,67 @@ export async function handleApiRequest(
 
     // Cassettes
     if (pathname === '/api/cassettes' && method === 'GET') {
-      sendJson(res, 200, { cassettes: store.listCassettes() });
+      sendJson(res, 200, { cassettes: store.listCassettes() }, allowedCorsOrigin);
+      return true;
+    }
+    if (pathname === '/api/cassettes/export' && method === 'GET') {
+      const bundle = {
+        format: 'glassbox-cassettes',
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        cassettes: store.listCassettes(),
+      };
+      const headersOut: Record<string, string> = {
+        'content-type': 'application/json; charset=utf-8',
+        'content-disposition': 'attachment; filename="glassbox-cassettes.json"',
+        'cache-control': 'no-store',
+      };
+      if (allowedCorsOrigin) {
+        headersOut['access-control-allow-origin'] = allowedCorsOrigin;
+        headersOut.vary = 'Origin';
+      }
+      res.writeHead(200, headersOut);
+      res.end(JSON.stringify(bundle, null, 2));
+      return true;
+    }
+    if (pathname === '/api/cassettes/import' && method === 'POST') {
+      const payload = await readJsonBody<unknown>(req, maxBodyBytes);
+      let list: unknown[];
+      if (Array.isArray(payload)) {
+        list = payload;
+      } else if (
+        payload &&
+        typeof payload === 'object' &&
+        Array.isArray((payload as { cassettes?: unknown }).cassettes)
+      ) {
+        list = (payload as { cassettes: unknown[] }).cassettes;
+      } else {
+        sendJson(
+          res,
+          400,
+          { error: 'Expected a JSON array of cassettes or an object with a cassettes[] array.' },
+          allowedCorsOrigin,
+        );
+        return true;
+      }
+      const result = store.importCassettes(list as CassetteRecord[]);
+      sendJson(res, 200, { ok: true, ...result }, allowedCorsOrigin);
       return true;
     }
     if (pathname === '/api/cassettes' && method === 'DELETE') {
       store.clearCassettes();
-      sendJson(res, 200, { ok: true });
+      sendJson(res, 200, { ok: true }, allowedCorsOrigin);
       return true;
     }
     const cassetteMatch = pathname.match(/^\/api\/cassettes\/([^/]+)$/);
     if (cassetteMatch && method === 'DELETE') {
       const deleted = store.deleteCassette(decodeURIComponent(cassetteMatch[1]!));
-      sendJson(res, deleted ? 200 : 404, deleted ? { ok: true } : { error: 'Cassette not found' });
+      sendJson(
+        res,
+        deleted ? 200 : 404,
+        deleted ? { ok: true } : { error: 'Cassette not found' },
+        allowedCorsOrigin,
+      );
       return true;
     }
 
@@ -453,21 +504,56 @@ export async function handleApiRequest(
     const bpResolveMatch = pathname.match(/^\/api\/breakpoints\/pending\/([^/]+)\/resolve$/);
     if (bpResolveMatch && method === 'POST') {
       if (!breakpoints) {
-        sendJson(res, 503, { error: 'Breakpoint manager unavailable' });
+        sendJson(res, 503, { error: 'Breakpoint manager unavailable' }, allowedCorsOrigin);
         return true;
       }
       const id = decodeURIComponent(bpResolveMatch[1]!);
-      const resolution = await readJsonBody<BreakpointResolution>(req);
+      const resolution = await readJsonBody<BreakpointResolution>(req, maxBodyBytes);
       if (!resolution.action || !['resume', 'mock', 'abort'].includes(resolution.action)) {
-        sendJson(res, 400, { error: 'action must be resume | mock | abort' });
+        sendJson(res, 400, { error: 'action must be resume | mock | abort' }, allowedCorsOrigin);
         return true;
       }
-      const resolved = breakpoints.resolve(id, resolution);
+      if (
+        resolution.modifiedStatusCode !== undefined &&
+        (typeof resolution.modifiedStatusCode !== 'number' ||
+          !Number.isFinite(resolution.modifiedStatusCode) ||
+          resolution.modifiedStatusCode < 100 ||
+          resolution.modifiedStatusCode > 599)
+      ) {
+        sendJson(
+          res,
+          400,
+          { error: 'modifiedStatusCode must be a valid HTTP status code (100-599)' },
+          allowedCorsOrigin,
+        );
+        return true;
+      }
+      const sanitizedResolution: BreakpointResolution = {
+        action: resolution.action,
+        ...(resolution.modifiedBody !== undefined ? { modifiedBody: resolution.modifiedBody } : {}),
+        ...(resolution.modifiedStatusCode !== undefined
+          ? { modifiedStatusCode: Math.trunc(resolution.modifiedStatusCode) }
+          : {}),
+        ...(resolution.mockStatusCode !== undefined
+          ? { mockStatusCode: resolution.mockStatusCode }
+          : {}),
+        ...(resolution.mockBody !== undefined ? { mockBody: resolution.mockBody } : {}),
+        ...(resolution.abortStatusCode !== undefined
+          ? { abortStatusCode: resolution.abortStatusCode }
+          : {}),
+        ...(resolution.abortMessage !== undefined ? { abortMessage: resolution.abortMessage } : {}),
+      };
+      const resolved = breakpoints.resolve(id, sanitizedResolution);
       if (!resolved) {
-        sendJson(res, 404, { error: 'Pending breakpoint not found or already resolved' });
+        sendJson(
+          res,
+          404,
+          { error: 'Pending breakpoint not found or already resolved' },
+          allowedCorsOrigin,
+        );
         return true;
       }
-      sendJson(res, 200, { ok: true, id, action: resolution.action });
+      sendJson(res, 200, { ok: true, id, action: sanitizedResolution.action }, allowedCorsOrigin);
       return true;
     }
 
@@ -622,19 +708,23 @@ export async function handleApiRequest(
         );
         return true;
       }
-      const result = await dispatchAlertWebhook(url, {
-        id: `alt_test_${randomUUID().slice(0, 8)}`,
-        severity: 'info',
-        rule: 'SESSION_BUDGET',
-        title: 'Glassbox Webhook Connectivity Test',
-        message: 'Sample guardrail alert dispatched from Glassbox Studio.',
-        sessionId: 'sess_test',
-        traceId: null,
-        metricValue: 0.5,
-        threshold: 1.0,
-        acknowledged: false,
-        createdAt: new Date().toISOString(),
-      });
+      const result = await dispatchAlertWebhook(
+        url,
+        {
+          id: `alt_test_${randomUUID().slice(0, 8)}`,
+          severity: 'info',
+          rule: 'SESSION_BUDGET',
+          title: 'Glassbox Webhook Connectivity Test',
+          message: 'Sample guardrail alert dispatched from Glassbox Studio.',
+          sessionId: 'sess_test',
+          traceId: null,
+          metricValue: 0.5,
+          threshold: 1.0,
+          acknowledged: false,
+          createdAt: new Date().toISOString(),
+        },
+        settings.security.allowPrivateUpstreams,
+      );
       sendJson(res, result.ok ? 200 : 400, result, allowedCorsOrigin);
       return true;
     }
@@ -764,6 +854,14 @@ export async function handleApiRequest(
           'content-disposition': 'attachment; filename="glassbox-report.html"',
         });
         res.end(exportTracesToHtml(traces));
+        return true;
+      }
+      if (format === 'har') {
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-disposition': 'attachment; filename="glassbox-traces.har"',
+        });
+        res.end(exportTracesToHar(traces));
         return true;
       }
       if (format === 'markdown' || format === 'md') {

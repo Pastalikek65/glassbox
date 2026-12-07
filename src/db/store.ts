@@ -42,6 +42,7 @@ export const DEFAULT_BREAKPOINT_CONFIG: BreakpointConfig = {
       id: 'bp_default_tools',
       name: 'Pause tool-enabled OpenAI / Anthropic calls',
       enabled: false,
+      phase: 'request',
       provider: 'all',
       modelContains: '',
       agentContains: '',
@@ -70,6 +71,8 @@ export const DEFAULT_SETTINGS: GlassboxSettings = {
     gemini: process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com',
     ollama: process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434',
     mcp: process.env.MCP_BASE_URL || 'http://127.0.0.1:3000',
+    azure: process.env.AZURE_OPENAI_ENDPOINT || '',
+    bedrock: process.env.AWS_BEDROCK_ENDPOINT || '',
   },
   guardrails: { ...DEFAULT_GUARDRAIL_CONFIG },
   routing: {
@@ -1226,6 +1229,126 @@ export class GlassboxStore {
 
   clearCassettes(): void {
     this.db.exec('DELETE FROM cassettes;');
+  }
+
+  importCassettes(records: CassetteRecord[]): {
+    importedCount: number;
+    skippedCount: number;
+  } {
+    if (!Array.isArray(records) || records.length === 0) {
+      return { importedCount: 0, skippedCount: 0 };
+    }
+
+    const validProviders = new Set<Provider>([
+      'openai',
+      'anthropic',
+      'gemini',
+      'ollama',
+      'mcp',
+      'azure',
+      'bedrock',
+      'custom',
+    ]);
+
+    let importedCount = 0;
+    let skippedCount = 0;
+    const now = new Date().toISOString();
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const raw of records as unknown[]) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          skippedCount++;
+          continue;
+        }
+        const rec = raw as Partial<Record<keyof CassetteRecord, unknown>>;
+        const cacheKey = typeof rec.cacheKey === 'string' ? rec.cacheKey.trim() : '';
+        const providerRaw = typeof rec.provider === 'string' ? rec.provider.trim() : '';
+        const model = typeof rec.model === 'string' ? rec.model.trim() : '';
+        const endpoint = typeof rec.endpoint === 'string' ? rec.endpoint.trim() : '';
+
+        if (
+          !cacheKey ||
+          !providerRaw ||
+          !validProviders.has(providerRaw as Provider) ||
+          !model ||
+          !endpoint
+        ) {
+          skippedCount++;
+          continue;
+        }
+
+        const existing = this.findCassette(cacheKey);
+        const id =
+          typeof rec.id === 'string' && rec.id.trim()
+            ? rec.id.trim()
+            : (existing?.id ?? `cas_${randomUUID().slice(0, 12)}`);
+
+        const rawHeaders = rec.responseHeaders;
+        const responseHeaders: Record<string, string> = {};
+        if (rawHeaders && typeof rawHeaders === 'object' && !Array.isArray(rawHeaders)) {
+          for (const [k, v] of Object.entries(rawHeaders as Record<string, unknown>)) {
+            if (v !== undefined && v !== null) {
+              responseHeaders[k] = String(v);
+            }
+          }
+        }
+
+        const httpStatus =
+          typeof rec.httpStatus === 'number' && Number.isFinite(rec.httpStatus)
+            ? Math.trunc(rec.httpStatus)
+            : 200;
+        const inputTokens =
+          typeof rec.inputTokens === 'number' && Number.isFinite(rec.inputTokens)
+            ? Math.max(0, Math.trunc(rec.inputTokens))
+            : 0;
+        const outputTokens =
+          typeof rec.outputTokens === 'number' && Number.isFinite(rec.outputTokens)
+            ? Math.max(0, Math.trunc(rec.outputTokens))
+            : 0;
+        const hitCount =
+          typeof rec.hitCount === 'number' && Number.isFinite(rec.hitCount)
+            ? Math.max(0, Math.trunc(rec.hitCount))
+            : 0;
+        const createdAt =
+          typeof rec.createdAt === 'string' && rec.createdAt.trim()
+            ? rec.createdAt.trim()
+            : (existing?.createdAt ?? now);
+        const lastUsedAt =
+          typeof rec.lastUsedAt === 'string' && rec.lastUsedAt.trim()
+            ? rec.lastUsedAt.trim()
+            : now;
+
+        this.upsertCassette({
+          id,
+          cacheKey,
+          provider: providerRaw as Provider,
+          model,
+          endpoint,
+          streamed: Boolean(rec.streamed),
+          httpStatus,
+          responseHeaders,
+          responseBody: rec.responseBody !== undefined ? rec.responseBody : {},
+          sseChunks: Array.isArray(rec.sseChunks) ? rec.sseChunks.map(String) : null,
+          inputTokens,
+          outputTokens,
+          hitCount,
+          createdAt,
+          lastUsedAt,
+        });
+        importedCount++;
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+
+    return { importedCount, skippedCount };
   }
 
   // --- Eval Suites & Runs ---
