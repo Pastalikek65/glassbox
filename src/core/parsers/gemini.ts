@@ -10,15 +10,18 @@ export function parseGeminiRequest(body: unknown, endpoint = ''): ParsedRequest 
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
   const model =
     typeof b.model === 'string' ? b.model : extractGeminiModelFromPath(endpoint);
-  const genCfg = (b.generationConfig && typeof b.generationConfig === 'object'
-    ? b.generationConfig
+  const rawGenCfg = b.generationConfig ?? b.generation_config;
+  const genCfg = (rawGenCfg && typeof rawGenCfg === 'object'
+    ? rawGenCfg
     : {}) as Record<string, unknown>;
   const temperature = typeof genCfg.temperature === 'number' ? genCfg.temperature : null;
   const stream = endpoint.includes('streamGenerateContent');
 
   let systemPrompt = '';
   const sysInstr = b.systemInstruction ?? b.system_instruction;
-  if (sysInstr && typeof sysInstr === 'object') {
+  if (typeof sysInstr === 'string') {
+    systemPrompt = sysInstr;
+  } else if (sysInstr && typeof sysInstr === 'object') {
     const parts = (sysInstr as Record<string, unknown>).parts;
     if (Array.isArray(parts)) {
       systemPrompt = parts
@@ -32,6 +35,7 @@ export function parseGeminiRequest(body: unknown, endpoint = ''): ParsedRequest 
     }
   }
 
+  let reqToolCounter = 0;
   const messages: NormalizedMessage[] = [];
   if (Array.isArray(b.contents)) {
     for (const item of b.contents) {
@@ -41,25 +45,30 @@ export function parseGeminiRequest(body: unknown, endpoint = ''): ParsedRequest 
       const parts = Array.isArray(c.parts) ? c.parts : [];
       const texts: string[] = [];
       const toolCalls: ToolCall[] = [];
-      const toolResponses: Array<{ name: string; content: string }> = [];
+      const toolResponses: Array<{ name: string; id?: string; content: string }> = [];
 
       for (const part of parts) {
         if (!part || typeof part !== 'object') continue;
         const p = part as Record<string, unknown>;
+        const rawFc = p.functionCall ?? p.function_call;
+        const rawFr = p.functionResponse ?? p.function_response;
         if (typeof p.text === 'string') {
           texts.push(p.text);
-        } else if (p.functionCall && typeof p.functionCall === 'object') {
-          const fc = p.functionCall as Record<string, unknown>;
+        } else if (rawFc && typeof rawFc === 'object') {
+          const fc = rawFc as Record<string, unknown>;
+          const callId =
+            typeof fc.id === 'string' && fc.id ? fc.id : `gem_fc_${reqToolCounter++}`;
           toolCalls.push({
-            id: `gem_fc_${toolCalls.length}`,
+            id: callId,
             name: String(fc.name || 'function'),
             arguments: JSON.stringify(fc.args ?? {}),
             parsedArguments: fc.args,
           });
-        } else if (p.functionResponse && typeof p.functionResponse === 'object') {
-          const fr = p.functionResponse as Record<string, unknown>;
+        } else if (rawFr && typeof rawFr === 'object') {
+          const fr = rawFr as Record<string, unknown>;
           toolResponses.push({
             name: String(fr.name || 'function'),
+            id: typeof fr.id === 'string' && fr.id ? fr.id : undefined,
             content: JSON.stringify(fr.response ?? {}),
           });
         }
@@ -70,6 +79,7 @@ export function parseGeminiRequest(body: unknown, endpoint = ''): ParsedRequest 
           messages.push({
             role: 'tool',
             name: tr.name,
+            toolCallId: tr.id,
             content: tr.content,
           });
         }
@@ -89,7 +99,8 @@ export function parseGeminiRequest(body: unknown, endpoint = ''): ParsedRequest 
   if (Array.isArray(b.tools)) {
     for (const toolEntry of b.tools) {
       if (!toolEntry || typeof toolEntry !== 'object') continue;
-      const decls = (toolEntry as Record<string, unknown>).functionDeclarations;
+      const te = toolEntry as Record<string, unknown>;
+      const decls = te.functionDeclarations ?? te.function_declarations;
       if (Array.isArray(decls)) {
         for (const decl of decls) {
           if (!decl || typeof decl !== 'object') continue;
@@ -114,7 +125,21 @@ export function parseGeminiRequest(body: unknown, endpoint = ''): ParsedRequest 
   };
 }
 
-export function parseGeminiResponse(body: unknown): ParsedResponse {
+interface GeminiChunkResult {
+  model?: string;
+  outputText: string;
+  outputThinking: string;
+  outputToolCalls: ToolCall[];
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  hasUsage: boolean;
+  hardError: string | null;
+  safetyNote: string | null;
+  stopReason?: string;
+}
+
+function parseSingleGeminiChunk(body: unknown, fcCounter: { n: number }): GeminiChunkResult {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
 
   if (b.error && typeof b.error === 'object') {
@@ -126,16 +151,23 @@ export function parseGeminiResponse(body: unknown): ParsedResponse {
       inputTokens: 0,
       outputTokens: 0,
       cachedTokens: 0,
-      errorMessage: typeof err.message === 'string' ? err.message : JSON.stringify(err),
+      hasUsage: false,
+      hardError: typeof err.message === 'string' ? err.message : JSON.stringify(err),
+      safetyNote: null,
     };
   }
 
   const texts: string[] = [];
   const thoughts: string[] = [];
   const outputToolCalls: ToolCall[] = [];
+  let finishReason: string | undefined;
 
   if (Array.isArray(b.candidates) && b.candidates.length > 0) {
     const candidate = b.candidates[0] as Record<string, unknown>;
+    const rawFinish = candidate.finishReason ?? candidate.finish_reason;
+    if (typeof rawFinish === 'string' && rawFinish) {
+      finishReason = rawFinish;
+    }
     const content = (candidate.content && typeof candidate.content === 'object'
       ? candidate.content
       : {}) as Record<string, unknown>;
@@ -143,14 +175,17 @@ export function parseGeminiResponse(body: unknown): ParsedResponse {
     for (const part of parts) {
       if (!part || typeof part !== 'object') continue;
       const p = part as Record<string, unknown>;
+      const rawFc = p.functionCall ?? p.function_call;
       if (p.thought === true && typeof p.text === 'string') {
         thoughts.push(p.text);
       } else if (typeof p.text === 'string') {
         texts.push(p.text);
-      } else if (p.functionCall && typeof p.functionCall === 'object') {
-        const fc = p.functionCall as Record<string, unknown>;
+      } else if (rawFc && typeof rawFc === 'object') {
+        const fc = rawFc as Record<string, unknown>;
+        const callId =
+          typeof fc.id === 'string' && fc.id ? fc.id : `gem_fc_${fcCounter.n++}`;
         outputToolCalls.push({
-          id: `gem_fc_${outputToolCalls.length}`,
+          id: callId,
           name: String(fc.name || 'function'),
           arguments: JSON.stringify(fc.args ?? {}),
           parsedArguments: fc.args,
@@ -159,23 +194,51 @@ export function parseGeminiResponse(body: unknown): ParsedResponse {
     }
   }
 
-  const usage = (b.usageMetadata && typeof b.usageMetadata === 'object'
-    ? b.usageMetadata
+  const rawPromptFeedback = b.promptFeedback ?? b.prompt_feedback;
+  const promptFeedback = (rawPromptFeedback && typeof rawPromptFeedback === 'object'
+    ? rawPromptFeedback
     : {}) as Record<string, unknown>;
+  const rawBlockReason = promptFeedback.blockReason ?? promptFeedback.block_reason;
+  const blockReason =
+    typeof rawBlockReason === 'string' && rawBlockReason && rawBlockReason !== 'BLOCK_REASON_UNSPECIFIED'
+      ? rawBlockReason
+      : undefined;
+
+  let safetyNote: string | null = null;
+  if (blockReason) {
+    safetyNote = `Gemini blocked response (blockReason: ${blockReason})`;
+  } else if (finishReason === 'SAFETY') {
+    safetyNote = 'Gemini response blocked by safety filter (finishReason: SAFETY)';
+  }
+
+  const rawUsage = b.usageMetadata ?? b.usage_metadata;
+  const hasUsage = Boolean(rawUsage && typeof rawUsage === 'object');
+  const usage = (hasUsage ? rawUsage : {}) as Record<string, unknown>;
+  const inputTokens = Number(usage.promptTokenCount ?? usage.prompt_token_count ?? 0) || 0;
+  const candidatesTokens = Number(usage.candidatesTokenCount ?? usage.candidates_token_count ?? 0) || 0;
+  const thoughtsTokens = Number(usage.thoughtsTokenCount ?? usage.thoughts_token_count ?? 0) || 0;
+  const outputTokens = candidatesTokens + thoughtsTokens;
+  const cachedTokens = Number(usage.cachedContentTokenCount ?? usage.cached_content_token_count ?? 0) || 0;
+
+  const rawModel = b.modelVersion ?? b.model_version;
+  const model = typeof rawModel === 'string' ? rawModel : undefined;
 
   return {
-    model: typeof b.modelVersion === 'string' ? b.modelVersion : undefined,
+    model,
     outputText: texts.join('\n'),
     outputThinking: thoughts.join('\n'),
     outputToolCalls,
-    inputTokens: Number(usage.promptTokenCount ?? 0) || 0,
-    outputTokens: Number(usage.candidatesTokenCount ?? 0) || 0,
-    cachedTokens: Number(usage.cachedContentTokenCount ?? 0) || 0,
-    errorMessage: null,
+    inputTokens,
+    outputTokens,
+    cachedTokens,
+    hasUsage,
+    hardError: null,
+    safetyNote,
+    stopReason: finishReason,
   };
 }
 
-export function parseGeminiSSE(rawStream: string): ParsedResponse {
+function aggregateGeminiChunks(chunks: unknown[], fcCounter: { n: number }): ParsedResponse {
   let model: string | undefined;
   let outputText = '';
   let outputThinking = '';
@@ -183,32 +246,28 @@ export function parseGeminiSSE(rawStream: string): ParsedResponse {
   let inputTokens = 0;
   let outputTokens = 0;
   let cachedTokens = 0;
-  let errorMessage: string | null = null;
+  let hardError: string | null = null;
+  let safetyNote: string | null = null;
+  let stopReason: string | undefined;
 
-  const lines = rawStream.split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) continue;
-    const payload = trimmed.slice(5).trim();
-    if (!payload) continue;
-
-    let chunk: unknown;
-    try {
-      chunk = JSON.parse(payload);
-    } catch {
-      continue;
-    }
-
-    const parsed = parseGeminiResponse(chunk);
+  for (const chunk of chunks) {
+    const parsed = parseSingleGeminiChunk(chunk, fcCounter);
     if (parsed.model) model = parsed.model;
     if (parsed.outputText) outputText += parsed.outputText;
     if (parsed.outputThinking) outputThinking += parsed.outputThinking;
     if (parsed.outputToolCalls.length > 0) outputToolCalls.push(...parsed.outputToolCalls);
-    if (parsed.inputTokens) inputTokens = parsed.inputTokens;
-    if (parsed.outputTokens) outputTokens = parsed.outputTokens;
-    if (parsed.cachedTokens) cachedTokens = parsed.cachedTokens;
-    if (parsed.errorMessage) errorMessage = parsed.errorMessage;
+    if (parsed.hasUsage) {
+      if (parsed.inputTokens) inputTokens = parsed.inputTokens;
+      if (parsed.outputTokens) outputTokens = parsed.outputTokens;
+      if (parsed.cachedTokens) cachedTokens = parsed.cachedTokens;
+    }
+    if (parsed.hardError) hardError = parsed.hardError;
+    if (parsed.safetyNote) safetyNote = parsed.safetyNote;
+    if (parsed.stopReason) stopReason = parsed.stopReason;
   }
+
+  const errorMessage =
+    hardError ?? (!outputText && outputToolCalls.length === 0 ? safetyNote : null);
 
   return {
     model,
@@ -218,6 +277,106 @@ export function parseGeminiSSE(rawStream: string): ParsedResponse {
     inputTokens,
     outputTokens,
     cachedTokens,
+    ...(stopReason ? { stopReason } : {}),
     errorMessage,
   };
+}
+
+export function parseGeminiResponse(body: unknown): ParsedResponse {
+  const fcCounter = { n: 0 };
+  if (Array.isArray(body)) {
+    return aggregateGeminiChunks(body, fcCounter);
+  }
+  const single = parseSingleGeminiChunk(body, fcCounter);
+  const errorMessage =
+    single.hardError ??
+    (!single.outputText && single.outputToolCalls.length === 0 ? single.safetyNote : null);
+  return {
+    model: single.model,
+    outputText: single.outputText,
+    outputThinking: single.outputThinking,
+    outputToolCalls: single.outputToolCalls,
+    inputTokens: single.inputTokens,
+    outputTokens: single.outputTokens,
+    cachedTokens: single.cachedTokens,
+    ...(single.stopReason ? { stopReason: single.stopReason } : {}),
+    errorMessage,
+  };
+}
+
+export function parseGeminiSSE(rawStream: string): ParsedResponse {
+  const chunks: unknown[] = [];
+  let sawDataLine = false;
+  let dataLines: string[] = [];
+
+  const flushFrame = () => {
+    if (dataLines.length === 0) return;
+    const joined = dataLines.join('\n').trim();
+    const pending = dataLines;
+    dataLines = [];
+    if (!joined || joined === '[DONE]') return;
+    try {
+      const parsed: unknown = JSON.parse(joined);
+      if (Array.isArray(parsed)) {
+        chunks.push(...parsed);
+      } else {
+        chunks.push(parsed);
+      }
+    } catch {
+      if (pending.length > 1) {
+        for (const singleLine of pending) {
+          const t = singleLine.trim();
+          if (!t || t === '[DONE]') continue;
+          try {
+            const parsed: unknown = JSON.parse(t);
+            if (Array.isArray(parsed)) chunks.push(...parsed);
+            else chunks.push(parsed);
+          } catch {
+            // skip malformed frame
+          }
+        }
+      }
+    }
+  };
+
+  const lines = rawStream.split(/\r?\n/);
+  for (const line of lines) {
+    if (line.trim() === '') {
+      flushFrame();
+      continue;
+    }
+    const leadingTrimmed = line.trimStart();
+    if (leadingTrimmed.startsWith('data:')) {
+      sawDataLine = true;
+      let dataPart = leadingTrimmed.slice(5);
+      if (dataPart.startsWith(' ')) dataPart = dataPart.slice(1);
+      dataLines.push(dataPart);
+    }
+  }
+  flushFrame();
+
+  if (!sawDataLine) {
+    const trimmedRaw = rawStream.trim();
+    if (trimmedRaw) {
+      try {
+        const parsed: unknown = JSON.parse(trimmedRaw);
+        if (parsed && typeof parsed === 'object') {
+          return parseGeminiResponse(parsed);
+        }
+      } catch {
+        // Not valid JSON
+      }
+    }
+    return {
+      outputText: '',
+      outputThinking: '',
+      outputToolCalls: [],
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      errorMessage: null,
+    };
+  }
+
+  return aggregateGeminiChunks(chunks, { n: 0 });
 }

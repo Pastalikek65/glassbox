@@ -9,7 +9,12 @@ import {
   parseGeminiResponse,
   parseGeminiSSE,
 } from './gemini.js';
-import { isMcpJsonRpcPayload, parseMcpRequest, parseMcpResponse } from './mcp.js';
+import {
+  isMcpJsonRpcPayload,
+  parseMcpRequest,
+  parseMcpResponse,
+  parseMcpSSE,
+} from './mcp.js';
 import {
   parseOpenAIRequest,
   parseOpenAIResponse,
@@ -19,6 +24,31 @@ import {
 } from './openai.js';
 
 export type { ParsedRequest, ParsedResponse };
+
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  if (headers[name]) return true;
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target && Boolean(v)) return true;
+  }
+  return false;
+}
+
+function hasSseDataLines(raw: string): boolean {
+  return /(?:^|\r?\n)\s*data:/m.test(raw);
+}
+
+function emptyParsedResponse(): ParsedResponse {
+  return {
+    outputText: '',
+    outputThinking: '',
+    outputToolCalls: [],
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    errorMessage: null,
+  };
+}
 
 export function detectProvider(
   endpoint: string,
@@ -33,16 +63,27 @@ export function detectProvider(
   if (lowerPath.startsWith('/mcp') || isMcpJsonRpcPayload(body)) {
     return 'mcp';
   }
-  if (lowerPath.startsWith('/v1/messages') || headers['anthropic-version'] || upstreamLower.includes('anthropic')) {
+  if (
+    lowerPath.startsWith('/v1/messages') ||
+    hasHeader(headers, 'anthropic-version') ||
+    upstreamLower.includes('anthropic')
+  ) {
     return 'anthropic';
   }
-  if (lowerPath.startsWith('/v1beta') || headers['x-goog-api-key'] || upstreamLower.includes('generativelanguage.googleapis')) {
+  if (
+    lowerPath.startsWith('/v1beta') ||
+    hasHeader(headers, 'x-goog-api-key') ||
+    upstreamLower.includes('generativelanguage.googleapis') ||
+    upstreamLower.includes('gemini')
+  ) {
     return 'gemini';
   }
-  if (upstreamLower.includes('11434') || upstreamLower.includes('ollama')) {
-    return 'ollama';
-  }
-  if (model && /^(llama|qwen|mistral|codellama|phi|gemma)/i.test(model)) {
+  if (
+    lowerPath.startsWith('/api/chat') ||
+    lowerPath.startsWith('/api/generate') ||
+    upstreamLower.includes('11434') ||
+    upstreamLower.includes('ollama')
+  ) {
     return 'ollama';
   }
   if (
@@ -52,6 +93,9 @@ export function detectProvider(
     upstreamLower.includes('openai')
   ) {
     return 'openai';
+  }
+  if (model && /^(llama|qwen|mistral|codellama|phi|gemma)/i.test(model)) {
+    return 'ollama';
   }
   return 'custom';
 }
@@ -81,19 +125,46 @@ export function parseProviderResponse(
   if (provider === 'mcp') {
     if (typeof bodyOrStream === 'string') {
       try {
-        return parseMcpResponse(JSON.parse(bodyOrStream));
+        const parsedJson: unknown = JSON.parse(bodyOrStream);
+        if (parsedJson && typeof parsedJson === 'object') {
+          return parseMcpResponse(parsedJson);
+        }
       } catch {
-        return parseMcpResponse({ result: { content: [{ type: 'text', text: bodyOrStream }] } });
+        // Not plain JSON — try MCP Streamable HTTP SSE before falling back
       }
+      const sseParsed = parseMcpSSE(bodyOrStream);
+      if (sseParsed) {
+        return sseParsed;
+      }
+      return parseMcpResponse({ result: { content: [{ type: 'text', text: bodyOrStream }] } });
     }
     return parseMcpResponse(bodyOrStream);
   }
 
-  if (isStream || typeof bodyOrStream === 'string') {
+  if (isStream) {
     const raw = typeof bodyOrStream === 'string' ? bodyOrStream : JSON.stringify(bodyOrStream);
     if (provider === 'anthropic') return parseAnthropicSSE(raw);
     if (provider === 'gemini') return parseGeminiSSE(raw);
     return parseOpenAISSE(raw);
+  }
+
+  if (typeof bodyOrStream === 'string') {
+    if (hasSseDataLines(bodyOrStream)) {
+      if (provider === 'anthropic') return parseAnthropicSSE(bodyOrStream);
+      if (provider === 'gemini') return parseGeminiSSE(bodyOrStream);
+      return parseOpenAISSE(bodyOrStream);
+    }
+    try {
+      const parsedJson: unknown = JSON.parse(bodyOrStream);
+      if (!parsedJson || typeof parsedJson !== 'object') {
+        return emptyParsedResponse();
+      }
+      if (provider === 'anthropic') return parseAnthropicResponse(parsedJson);
+      if (provider === 'gemini') return parseGeminiResponse(parsedJson);
+      return parseOpenAIResponse(parsedJson);
+    } catch {
+      return emptyParsedResponse();
+    }
   }
 
   if (provider === 'anthropic') return parseAnthropicResponse(bodyOrStream);
