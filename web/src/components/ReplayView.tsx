@@ -21,12 +21,14 @@ interface ReplayViewProps {
 }
 
 const POPULAR_MODELS = [
+  'gpt-5',
+  'gpt-5-mini',
   'gpt-4.1',
   'gpt-4.1-mini',
   'gpt-4o',
-  'gpt-4o-mini',
-  'claude-3-7-sonnet',
-  'claude-3-5-haiku',
+  'claude-sonnet-4-5',
+  'claude-opus-4-5',
+  'claude-haiku-4-5',
   'gemini-2.5-pro',
   'gemini-2.5-flash',
   'qwen2.5-coder:32b',
@@ -63,19 +65,29 @@ export function ReplayView({
   }, [traces, selectedId]);
 
   useEffect(() => {
-    if (!selectedId) return;
+    if (!selectedId) {
+      setBaseTrace(null);
+      return;
+    }
     let cancelled = false;
-    api.getTrace(selectedId).then((t) => {
-      if (cancelled) return;
-      setBaseTrace(t);
-      setModel(t.model);
-      setTemperature(t.temperature ?? 0.2);
-      setSystemPrompt(t.systemPrompt);
-      const lastUser = [...t.messages].reverse().find((m) => m.role === 'user');
-      setUserPrompt(lastUser?.content ?? '');
-      setDiffResult(null);
-      setError(null);
-    });
+    api
+      .getTrace(selectedId)
+      .then((t) => {
+        if (cancelled) return;
+        setBaseTrace(t);
+        setModel(t.model);
+        setTemperature(t.temperature ?? 0.2);
+        setSystemPrompt(t.systemPrompt);
+        const lastUser = [...t.messages].reverse().find((m) => m.role === 'user');
+        setUserPrompt(lastUser?.content ?? '');
+        setDiffResult(null);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setBaseTrace(null);
+        setError((err as Error).message || 'Failed to load source trace');
+      });
     return () => {
       cancelled = true;
     };
@@ -165,7 +177,13 @@ export function ReplayView({
         </div>
       )}
 
-      {/* Editor + Controls */}
+      {/* Empty State or Editor + Controls */}
+      {!baseTrace && traces.length === 0 ? (
+        <div className="rounded-xl border border-slate-800 bg-[#0c1018] p-12 text-center text-xs text-slate-400">
+          No captured traces available yet. Send a request through Glassbox or click <strong>Seed Demo</strong> to start time-travel debugging.
+        </div>
+      ) : null}
+
       {baseTrace && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-5 rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-4">
@@ -278,7 +296,7 @@ export function ReplayView({
                           : 'text-amber-300'
                       }`}
                     >
-                      {diffResult.stats.costDeltaUsd >= 0 ? '+' : ''}
+                      {diffResult.stats.costDeltaUsd > 0 ? '+' : ''}
                       {formatUsd(diffResult.stats.costDeltaUsd)}
                     </div>
                   </div>
@@ -291,7 +309,7 @@ export function ReplayView({
                           : 'text-amber-300'
                       }`}
                     >
-                      {diffResult.stats.latencyDeltaMs >= 0 ? '+' : ''}
+                      {diffResult.stats.latencyDeltaMs > 0 ? '+' : ''}
                       {formatDuration(diffResult.stats.latencyDeltaMs)}
                     </div>
                   </div>

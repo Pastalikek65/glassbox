@@ -26,6 +26,7 @@ export function PromptsView({
   const [model, setModel] = useState('gpt-4.1');
   const [temperature, setTemperature] = useState(0.2);
   const [commitMessage, setCommitMessage] = useState('');
+  const [committing, setCommitting] = useState(false);
   const [vars, setVars] = useState<Record<string, string>>({});
   const [copied, setCopied] = useState(false);
 
@@ -37,6 +38,7 @@ export function PromptsView({
 
   // New prompt modal/inline state
   const [creating, setCreating] = useState(false);
+  const [savingNew, setSavingNew] = useState(false);
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [newTags, setNewTags] = useState('agent, production');
@@ -45,21 +47,32 @@ export function PromptsView({
   );
 
   const loadPrompts = async () => {
-    const res = await api.getPrompts();
-    setPrompts(res.prompts);
-    if (!selectedId && res.prompts.length > 0) {
-      setSelectedId(res.prompts[0]!.id);
+    try {
+      const res = await api.getPrompts();
+      setPrompts(res.prompts);
+      if (!selectedId && res.prompts.length > 0) {
+        setSelectedId(res.prompts[0]!.id);
+      }
+    } catch (err) {
+      onNotify('error', 'Failed to load prompt library', (err as Error).message);
     }
   };
 
   useEffect(() => {
-    loadPrompts();
+    void loadPrompts();
   }, []);
 
   const selected = useMemo(
     () => prompts.find((p) => p.id === selectedId) ?? null,
     [prompts, selectedId],
   );
+
+  // Reset diff panel & variables when switching to another prompt
+  useEffect(() => {
+    setShowDiff(false);
+    setVars({});
+    setDiffLines([]);
+  }, [selected?.id]);
 
   useEffect(() => {
     if (!selected) return;
@@ -72,15 +85,18 @@ export function PromptsView({
       setFromVer(Math.max(1, latest.version - 1));
       setToVer(latest.version);
     }
+    if (selected.versions.length <= 1) {
+      setShowDiff(false);
+    }
   }, [selected?.id, selected?.currentVersion]);
 
   useEffect(() => {
-    if (!showDiff || !selected) return;
+    if (!showDiff || !selected || selected.versions.length <= 1) return;
     api
       .getPromptDiff(selected.id, fromVer, toVer)
       .then((res) => setDiffLines(res.lines))
       .catch(() => setDiffLines([]));
-  }, [showDiff, selected?.id, fromVer, toVer]);
+  }, [showDiff, selected?.id, selected?.versions.length, fromVer, toVer]);
 
   const detectedVars = useMemo(() => {
     const matches = new Set<string>();
@@ -111,44 +127,63 @@ export function PromptsView({
   }, [prompts, search]);
 
   const handleCommitVersion = async () => {
-    if (!selected || !content.trim()) return;
-    const updated = await api.addPromptVersion(selected.id, {
-      content,
-      model,
-      temperature,
-      commitMessage: commitMessage.trim() || `Commit v${selected.currentVersion + 1}`,
-    });
-    onNotify('success', `Committed ${updated.name} v${updated.currentVersion}`);
-    await loadPrompts();
+    if (!selected || !content.trim() || committing) return;
+    setCommitting(true);
+    try {
+      const updated = await api.addPromptVersion(selected.id, {
+        content,
+        model,
+        temperature,
+        commitMessage: commitMessage.trim() || `Commit v${selected.currentVersion + 1}`,
+      });
+      onNotify('success', `Committed ${updated.name} v${updated.currentVersion}`);
+      await loadPrompts();
+    } catch (err) {
+      onNotify('error', 'Failed to commit prompt version', (err as Error).message);
+    } finally {
+      setCommitting(false);
+    }
   };
 
   const handleCreatePrompt = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim() || !newContent.trim()) return;
-    const created = await api.createPrompt({
-      name: newName.trim(),
-      description: newDesc.trim(),
-      tags: newTags
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      content: newContent,
-      model: 'gpt-4.1',
-      temperature: 0.2,
-    });
-    setCreating(false);
-    setNewName('');
-    setNewDesc('');
-    setSelectedId(created.id);
-    onNotify('success', 'Prompt template created', created.name);
-    await loadPrompts();
+    if (!newName.trim() || !newContent.trim() || savingNew) return;
+    setSavingNew(true);
+    try {
+      const created = await api.createPrompt({
+        name: newName.trim(),
+        description: newDesc.trim(),
+        tags: newTags
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        content: newContent,
+        model: 'gpt-4.1',
+        temperature: 0.2,
+      });
+      setCreating(false);
+      setNewName('');
+      setNewDesc('');
+      setSelectedId(created.id);
+      onNotify('success', 'Prompt template created', created.name);
+      await loadPrompts();
+    } catch (err) {
+      onNotify('error', 'Failed to create prompt', (err as Error).message);
+    } finally {
+      setSavingNew(false);
+    }
   };
 
-  const handleDelete = async (id: string) => {
-    await api.deletePrompt(id);
-    if (selectedId === id) setSelectedId(null);
-    onNotify('info', 'Prompt deleted');
-    await loadPrompts();
+  const handleDelete = async (id: string, name: string) => {
+    if (!window.confirm(`Delete prompt template "${name}" and all its versions?`)) return;
+    try {
+      await api.deletePrompt(id);
+      if (selectedId === id) setSelectedId(null);
+      onNotify('info', 'Prompt deleted');
+      await loadPrompts();
+    } catch (err) {
+      onNotify('error', 'Failed to delete prompt', (err as Error).message);
+    }
   };
 
   return (
@@ -165,6 +200,7 @@ export function PromptsView({
           </p>
         </div>
         <button
+          type="button"
           onClick={() => setCreating(!creating)}
           className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/30 cursor-pointer"
         >
@@ -216,9 +252,10 @@ export function PromptsView({
             </button>
             <button
               type="submit"
-              className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 cursor-pointer"
+              disabled={savingNew}
+              className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-50 cursor-pointer"
             >
-              Save v1
+              {savingNew ? 'Saving...' : 'Save v1'}
             </button>
           </div>
         </form>
@@ -232,6 +269,7 @@ export function PromptsView({
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              aria-label="Filter prompt templates"
               placeholder="Filter prompt templates..."
               className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#0c1018] border border-slate-800 text-xs text-slate-200"
             />
@@ -239,16 +277,19 @@ export function PromptsView({
 
           {filteredPrompts.length === 0 ? (
             <div className="rounded-xl border border-slate-800 bg-[#0c1018] p-6 text-xs text-slate-500 text-center">
-              No prompt templates yet.
+              {prompts.length === 0
+                ? 'No prompt templates yet.'
+                : `No prompts match "${search.trim()}".`}
             </div>
           ) : (
             filteredPrompts.map((p) => {
               const active = p.id === selected?.id;
               return (
-                <div
+                <button
                   key={p.id}
+                  type="button"
                   onClick={() => setSelectedId(p.id)}
-                  className={`rounded-xl border p-3.5 cursor-pointer transition-colors ${
+                  className={`w-full text-left rounded-xl border p-3.5 cursor-pointer transition-colors ${
                     active
                       ? 'bg-cyan-500/10 border-cyan-500/35'
                       : 'bg-[#0c1018] border-slate-800/90 hover:border-slate-700'
@@ -278,7 +319,7 @@ export function PromptsView({
                       {formatRelativeTime(p.updatedAt)}
                     </span>
                   </div>
-                </div>
+                </button>
               );
             })
           )}
@@ -306,6 +347,7 @@ export function PromptsView({
                 <div className="flex items-center gap-2">
                   {selected.versions.length > 1 && (
                     <button
+                      type="button"
                       onClick={() => setShowDiff(!showDiff)}
                       className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border cursor-pointer ${
                         showDiff
@@ -318,7 +360,9 @@ export function PromptsView({
                     </button>
                   )}
                   <button
-                    onClick={() => handleDelete(selected.id)}
+                    type="button"
+                    aria-label={`Delete prompt ${selected.name}`}
+                    onClick={() => handleDelete(selected.id, selected.name)}
                     className="p-1.5 rounded-lg text-slate-500 hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -326,11 +370,12 @@ export function PromptsView({
                 </div>
               </div>
 
-              {showDiff && (
+              {showDiff && selected.versions.length > 1 && (
                 <div className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-2.5">
-                  <div className="flex items-center gap-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-3 text-xs">
                     <span className="text-slate-400">Compare</span>
                     <select
+                      aria-label="Compare from version"
                       value={fromVer}
                       onChange={(e) => setFromVer(Number(e.target.value))}
                       className="px-2 py-1 rounded bg-slate-900 border border-slate-800 font-mono text-slate-200"
@@ -343,6 +388,7 @@ export function PromptsView({
                     </select>
                     <span className="text-slate-500">&rarr;</span>
                     <select
+                      aria-label="Compare to version"
                       value={toVer}
                       onChange={(e) => setToVer(Number(e.target.value))}
                       className="px-2 py-1 rounded bg-slate-900 border border-slate-800 font-mono text-slate-200"
@@ -377,7 +423,7 @@ export function PromptsView({
               )}
 
               {/* Editor Fields */}
-              <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div>
                   <label className="block text-slate-400 mb-1">Recommended Model</label>
                   <input
@@ -436,6 +482,8 @@ export function PromptsView({
                       {renderedPreview}
                     </pre>
                     <button
+                      type="button"
+                      aria-label="Copy rendered prompt"
                       onClick={() => {
                         navigator.clipboard?.writeText(renderedPreview);
                         setCopied(true);
@@ -458,11 +506,13 @@ export function PromptsView({
                   className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
                 />
                 <button
+                  type="button"
+                  disabled={committing || !content.trim()}
                   onClick={handleCommitVersion}
-                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-slate-950 cursor-pointer"
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-slate-950 disabled:opacity-50 cursor-pointer"
                 >
                   <GitCommit className="w-3.5 h-3.5" />
-                  Commit v{selected.currentVersion + 1}
+                  {committing ? 'Committing...' : `Commit v${selected.currentVersion + 1}`}
                 </button>
               </div>
             </div>

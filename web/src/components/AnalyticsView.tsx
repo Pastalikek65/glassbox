@@ -6,6 +6,7 @@ import {
   Coins,
   Cpu,
   GitBranch,
+  RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
 import { formatDuration, formatTokens, formatUsd } from '../lib/api';
@@ -23,12 +24,38 @@ const PROVIDER_COLORS: Record<Provider, string> = {
 
 export function AnalyticsView({
   analytics,
+  loading = false,
+  error = null,
+  onRetry,
   onSelectSession,
 }: {
   analytics: AnalyticsSummary | null;
+  loading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   onSelectSession?: (sessionId: string) => void;
 }) {
   if (!analytics) {
+    if (error && !loading) {
+      return (
+        <div className="rounded-xl border border-slate-800 bg-[#0c1018] p-10 text-center space-y-3">
+          <div className="text-sm font-medium text-amber-300">
+            Unable to load telemetry analytics
+          </div>
+          <div className="text-xs font-mono text-slate-400">{error}</div>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/30 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Retry
+            </button>
+          )}
+        </div>
+      );
+    }
     return <div className="text-sm text-slate-400">Loading telemetry analytics...</div>;
   }
 
@@ -61,9 +88,10 @@ export function AnalyticsView({
     return seg;
   });
 
-  const totalTokenSum = Math.max(1, t.totalInputTokens + t.totalOutputTokens);
-  const uncachedIn = Math.max(0, t.totalInputTokens - t.totalCachedTokens);
-  const cachedPct = (t.totalCachedTokens / totalTokenSum) * 100;
+  const cachedTokensClamped = Math.min(t.totalCachedTokens, t.totalInputTokens);
+  const uncachedIn = Math.max(0, t.totalInputTokens - cachedTokensClamped);
+  const totalTokenSum = Math.max(1, uncachedIn + cachedTokensClamped + t.totalOutputTokens);
+  const cachedPct = (cachedTokensClamped / totalTokenSum) * 100;
   const uncachedInPct = (uncachedIn / totalTokenSum) * 100;
   const outputPct = (t.totalOutputTokens / totalTokenSum) * 100;
 
@@ -131,30 +159,34 @@ export function AnalyticsView({
             <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
               Provider Mix
             </div>
-            {donutSegments.map((s) => {
-              const displayProvider: Record<string, string> = {
-                openai: 'OpenAI',
-                anthropic: 'Anthropic',
-                gemini: 'Gemini',
-                ollama: 'Ollama',
-                mcp: 'MCP',
-                custom: 'Custom',
-              };
-              return (
-                <div key={s.provider} className="flex items-center justify-between text-xs">
-                  <span className="flex items-center gap-1.5 text-slate-300">
-                    <span
-                      className="w-2 h-2 rounded-full"
-                      style={{ backgroundColor: s.color }}
-                    />
-                    {displayProvider[s.provider] ?? s.provider}
-                  </span>
-                  <span className="font-mono text-slate-400">
-                    {s.count} ({s.pct}%)
-                  </span>
-                </div>
-              );
-            })}
+            {donutSegments.length === 0 ? (
+              <div className="text-xs text-slate-500">No provider traffic yet.</div>
+            ) : (
+              donutSegments.map((s) => {
+                const displayProvider: Record<string, string> = {
+                  openai: 'OpenAI',
+                  anthropic: 'Anthropic',
+                  gemini: 'Gemini',
+                  ollama: 'Ollama',
+                  mcp: 'MCP',
+                  custom: 'Custom',
+                };
+                return (
+                  <div key={s.provider} className="flex items-center justify-between text-xs">
+                    <span className="flex items-center gap-1.5 text-slate-300">
+                      <span
+                        className="w-2 h-2 rounded-full"
+                        style={{ backgroundColor: s.color }}
+                      />
+                      {displayProvider[s.provider] ?? s.provider}
+                    </span>
+                    <span className="font-mono text-slate-400">
+                      {s.count} ({s.pct}%)
+                    </span>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
 
@@ -226,7 +258,7 @@ export function AnalyticsView({
                       </div>
                       <div className="font-mono text-slate-300 flex items-center gap-3">
                         <span className="text-slate-500">{m.traces} calls</span>
-                        <span className="text-slate-400">{m.avgDurationMs}ms</span>
+                        <span className="text-slate-400">{formatDuration(m.avgDurationMs)}</span>
                         <span className="text-emerald-300">{formatUsd(m.costUsd)}</span>
                       </div>
                     </div>
@@ -275,22 +307,27 @@ export function AnalyticsView({
                   const slotW = Math.min(76, Math.floor(380 / count));
                   const totalW = slotW * count;
                   const startX = Math.max(20, Math.floor((420 - totalW) / 2));
-                  const barW = Math.min(44, Math.max(10, slotW - 16));
+                  const barW = Math.min(44, Math.max(8, slotW - (count > 14 ? 6 : 16)));
                   const x = startX + i * slotW + Math.floor((slotW - barW) / 2);
                   const barH = Math.max(8, (h.traces / maxHourTraces) * 96);
                   const errH = h.errors > 0 ? Math.max(4, (h.errors / maxHourTraces) * 96) : 0;
+                  const labelStep = count > 10 ? Math.ceil(count / 8) : 1;
+                  const showLabel = i % labelStep === 0 || i === count - 1;
                   return (
                     <g key={h.bucket}>
-                      <text
-                        x={x + barW / 2}
-                        y={120 - barH}
-                        textAnchor="middle"
-                        fill="#94a3b8"
-                        fontSize="9.5"
-                        fontFamily="monospace"
-                      >
-                        {h.traces}
-                      </text>
+                      <title>{`${h.bucket}: ${h.traces} request(s), ${h.errors} error(s), ${formatUsd(h.costUsd)}`}</title>
+                      {(count <= 14 || showLabel) && (
+                        <text
+                          x={x + barW / 2}
+                          y={120 - barH}
+                          textAnchor="middle"
+                          fill="#94a3b8"
+                          fontSize="9.5"
+                          fontFamily="monospace"
+                        >
+                          {h.traces}
+                        </text>
+                      )}
                       <rect
                         x={x}
                         y={126 - barH}
@@ -311,16 +348,18 @@ export function AnalyticsView({
                           fillOpacity={0.92}
                         />
                       )}
-                      <text
-                        x={x + barW / 2}
-                        y={144}
-                        textAnchor="middle"
-                        fill="#64748b"
-                        fontSize="9.5"
-                        fontFamily="monospace"
-                      >
-                        {h.bucket.slice(11, 16)}
-                      </text>
+                      {showLabel && (
+                        <text
+                          x={x + barW / 2}
+                          y={144}
+                          textAnchor="middle"
+                          fill="#64748b"
+                          fontSize="9.5"
+                          fontFamily="monospace"
+                        >
+                          {h.bucket.slice(11, 16)}
+                        </text>
+                      )}
                     </g>
                   );
                 })}
@@ -345,26 +384,31 @@ export function AnalyticsView({
             <GitBranch className="w-3.5 h-3.5 text-cyan-400" />
             Top Agent Sessions
           </div>
-          <div className="divide-y divide-slate-800/70 text-xs">
-            {analytics.topSessions.map((s) => (
-              <button
-                key={s.sessionId}
-                onClick={() => onSelectSession?.(s.sessionId)}
-                className="w-full py-2 px-2 rounded flex items-center justify-between hover:bg-slate-900/60 text-left cursor-pointer"
-              >
-                <div>
-                  <div className="font-mono text-cyan-300">{s.sessionId}</div>
-                  <div className="text-[11px] text-slate-500">
-                    {s.agentNames.join(', ')} · {s.traceCount} spans · peak {s.peakContextPct}% ctx
+          {analytics.topSessions.length === 0 ? (
+            <div className="text-xs text-slate-500 py-4 text-center">No agent sessions captured yet.</div>
+          ) : (
+            <div className="divide-y divide-slate-800/70 text-xs">
+              {analytics.topSessions.map((s) => (
+                <button
+                  key={s.sessionId}
+                  type="button"
+                  onClick={() => onSelectSession?.(s.sessionId)}
+                  className="w-full py-2 px-2 rounded flex items-center justify-between hover:bg-slate-900/60 text-left cursor-pointer"
+                >
+                  <div>
+                    <div className="font-mono text-cyan-300">{s.sessionId}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {s.agentNames.join(', ')} · {s.traceCount} spans · peak {s.peakContextPct}% ctx
+                    </div>
                   </div>
-                </div>
-                <div className="text-right font-mono">
-                  <div className="text-emerald-300">{formatUsd(s.totalCostUsd)}</div>
-                  <div className="text-[11px] text-slate-500">{formatTokens(s.totalTokens)} tok</div>
-                </div>
-              </button>
-            ))}
-          </div>
+                  <div className="text-right font-mono">
+                    <div className="text-emerald-300">{formatUsd(s.totalCostUsd)}</div>
+                    <div className="text-[11px] text-slate-500">{formatTokens(s.totalTokens)} tok</div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="lg:col-span-6 rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-3">

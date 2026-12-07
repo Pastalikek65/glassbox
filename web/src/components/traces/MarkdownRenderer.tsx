@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 interface MarkdownRendererProps {
@@ -9,10 +9,61 @@ interface MarkdownRendererProps {
 type Block =
   | { type: 'code'; lang: string; code: string }
   | { type: 'heading'; level: number; text: string }
+  | { type: 'hr' }
   | { type: 'blockquote'; lines: string[] }
   | { type: 'list'; ordered: boolean; items: string[] }
   | { type: 'table'; headers: string[]; rows: string[][] }
   | { type: 'paragraph'; text: string };
+
+const HASH_COMMENT_LANGS = new Set([
+  'py',
+  'python',
+  'sh',
+  'bash',
+  'zsh',
+  'shell',
+  'yaml',
+  'yml',
+  'toml',
+  'rb',
+  'ruby',
+  'perl',
+  'r',
+  'dockerfile',
+  'makefile',
+  'ini',
+  'conf',
+  'env',
+]);
+
+const SLASH_COMMENT_LANGS = new Set([
+  'js',
+  'jsx',
+  'ts',
+  'tsx',
+  'javascript',
+  'typescript',
+  'c',
+  'cpp',
+  'cc',
+  'h',
+  'hpp',
+  'cs',
+  'csharp',
+  'java',
+  'go',
+  'rust',
+  'rs',
+  'swift',
+  'kotlin',
+  'kt',
+  'php',
+  'jsonc',
+  'css',
+  'scss',
+]);
+
+const DASH_COMMENT_LANGS = new Set(['sql', 'lua', 'haskell', 'hs', 'ada']);
 
 function parseMarkdownBlocks(src: string): Block[] {
   const lines = src.replace(/\r\n/g, '\n').split('\n');
@@ -20,19 +71,23 @@ function parseMarkdownBlocks(src: string): Block[] {
   let i = 0;
 
   while (i < lines.length) {
+    const startIndex = i;
     const line = lines[i]!;
 
-    // Fenced code block
-    const fence = line.match(/^```(\S*)\s*$/);
+    // Fenced code block (accepts info strings with spaces/attributes, e.g. ```ts title="foo.ts")
+    const fence = line.match(/^```([^\n]*)$/);
     if (fence) {
-      const lang = fence[1] || 'text';
+      const info = (fence[1] || '').trim();
+      const lang = info.split(/\s+/)[0] || 'text';
       const codeLines: string[] = [];
       i++;
       while (i < lines.length && !/^```\s*$/.test(lines[i]!)) {
         codeLines.push(lines[i]!);
         i++;
       }
-      i++; // skip closing ```
+      if (i < lines.length) {
+        i++; // skip closing ```
+      }
       blocks.push({ type: 'code', lang, code: codeLines.join('\n') });
       continue;
     }
@@ -42,10 +97,17 @@ function parseMarkdownBlocks(src: string): Block[] {
       continue;
     }
 
-    // Heading
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
-    if (heading) {
-      blocks.push({ type: 'heading', level: heading[1]!.length, text: heading[2]! });
+    // Horizontal rule
+    if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
+      blocks.push({ type: 'hr' });
+      i++;
+      continue;
+    }
+
+    // Heading (H1-H6)
+    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+    if (heading && heading[2]!.trim().length > 0) {
+      blocks.push({ type: 'heading', level: heading[1]!.length, text: heading[2]!.trim() });
       i++;
       continue;
     }
@@ -75,9 +137,9 @@ function parseMarkdownBlocks(src: string): Block[] {
     }
 
     // Blockquote
-    if (line.trim().startsWith('> ')) {
+    if (/^\s*>/.test(line)) {
       const qLines: string[] = [];
-      while (i < lines.length && lines[i]!.trim().startsWith('>')) {
+      while (i < lines.length && /^\s*>/.test(lines[i]!)) {
         qLines.push(lines[i]!.trim().replace(/^>\s?/, ''));
         i++;
       }
@@ -88,13 +150,13 @@ function parseMarkdownBlocks(src: string): Block[] {
     // Unordered or Ordered List
     const ulMatch = line.match(/^\s*[-*+]\s+(.+)$/);
     const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
-    if (ulMatch || olMatch) {
-      const ordered = Boolean(olMatch);
+    if ((ulMatch && ulMatch[1]!.trim()) || (olMatch && olMatch[1]!.trim())) {
+      const ordered = Boolean(olMatch && olMatch[1]!.trim());
       const items: string[] = [];
       const itemRe = ordered ? /^\s*\d+\.\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/;
       while (i < lines.length) {
         const m = lines[i]!.match(itemRe);
-        if (!m) break;
+        if (!m || !m[1]!.trim()) break;
         items.push(m[1]!);
         i++;
       }
@@ -102,22 +164,32 @@ function parseMarkdownBlocks(src: string): Block[] {
       continue;
     }
 
-    // Paragraph
-    const pLines: string[] = [];
+    // Paragraph (always consumes at least the current line so `i` strictly advances)
+    const pLines: string[] = [line];
+    i++;
     while (
       i < lines.length &&
       lines[i]!.trim() &&
       !/^```/.test(lines[i]!) &&
-      !/^#{1,4}\s+/.test(lines[i]!) &&
-      !/^\s*[-*+]\s+/.test(lines[i]!) &&
-      !/^\s*\d+\.\s+/.test(lines[i]!) &&
-      !lines[i]!.trim().startsWith('> ')
+      !/^\s*(?:[-*_]\s*){3,}$/.test(lines[i]!) &&
+      !/^#{1,6}\s+\S/.test(lines[i]!) &&
+      !/^\s*[-*+]\s+\S/.test(lines[i]!) &&
+      !/^\s*\d+\.\s+\S/.test(lines[i]!) &&
+      !/^\s*>/.test(lines[i]!) &&
+      !(
+        lines[i]!.includes('|') &&
+        i + 1 < lines.length &&
+        /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]!)
+      )
     ) {
       pLines.push(lines[i]!);
       i++;
     }
-    if (pLines.length > 0) {
-      blocks.push({ type: 'paragraph', text: pLines.join('\n') });
+    blocks.push({ type: 'paragraph', text: pLines.join('\n') });
+
+    // Defensive safety invariant: guarantee strict forward progress
+    if (i === startIndex) {
+      i++;
     }
   }
 
@@ -126,7 +198,8 @@ function parseMarkdownBlocks(src: string): Block[] {
 
 function renderInline(text: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+  const tokenRe =
+    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/(?:[^\s()]+|\([^\s()]*\))+)\))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let keyIdx = 0;
@@ -163,7 +236,7 @@ function renderInline(text: string): React.ReactNode[] {
           key={keyIdx++}
           href={match[3]}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
           className="text-cyan-400 underline hover:text-cyan-300"
         >
           {match[2]}
@@ -180,16 +253,18 @@ function renderInline(text: string): React.ReactNode[] {
 }
 
 function highlightCodeLine(line: string, lang: string): React.ReactNode {
+  const lowerLang = lang.toLowerCase();
   const trimmed = line.trim();
-  if (
-    trimmed.startsWith('//') ||
-    trimmed.startsWith('#') ||
-    trimmed.startsWith('--')
-  ) {
+  const isCommentLine =
+    (trimmed.startsWith('//') && (SLASH_COMMENT_LANGS.has(lowerLang) || lowerLang === 'text')) ||
+    (trimmed.startsWith('#') && HASH_COMMENT_LANGS.has(lowerLang)) ||
+    (trimmed.startsWith('--') && DASH_COMMENT_LANGS.has(lowerLang));
+
+  if (isCommentLine) {
     return <span className="text-slate-500 italic">{line}</span>;
   }
 
-  const isJson = lang.toLowerCase() === 'json';
+  const isJson = lowerLang === 'json' || lowerLang === 'jsonc';
   const tokenRe = isJson
     ? /("(?:\\.|[^"\\])*"\s*:)|("(?:\\.|[^"\\])*")|(\b(?:true|false|null)\b)|(-?\b\d+(?:\.\d+)?\b)/g
     : /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\b(?:const|let|var|function|async|await|return|import|export|from|if|else|for|while|class|interface|type|def|try|catch|except|with|as|new|true|false|null|None|True|False|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE)\b)|(\b\d+(?:\.\d+)?\b)/g;
@@ -259,7 +334,13 @@ function highlightCodeLine(line: string, lang: string): React.ReactNode {
   return parts.length > 0 ? parts : line;
 }
 
-function CodeBlockCard({ lang, code }: { lang: string; code: string }) {
+const CodeBlockCard = React.memo(function CodeBlockCard({
+  lang,
+  code,
+}: {
+  lang: string;
+  code: string;
+}) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -268,14 +349,16 @@ function CodeBlockCard({ lang, code }: { lang: string; code: string }) {
     setTimeout(() => setCopied(false), 1600);
   };
 
-  const lines = code.split('\n');
+  const lines = useMemo(() => code.split('\n'), [code]);
 
   return (
     <div className="rounded-lg border border-slate-800 bg-[#06090f] overflow-hidden my-2">
       <div className="px-3 py-1.5 border-b border-slate-800/80 bg-slate-900/70 flex items-center justify-between text-[10px] font-mono text-slate-400">
         <span className="uppercase tracking-wider">{lang || 'code'}</span>
         <button
+          type="button"
           onClick={handleCopy}
+          aria-label={`Copy ${lang || 'code'} block`}
           className="inline-flex items-center gap-1 text-slate-400 hover:text-cyan-300 cursor-pointer"
         >
           {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
@@ -291,33 +374,44 @@ function CodeBlockCard({ lang, code }: { lang: string; code: string }) {
       </pre>
     </div>
   );
-}
+});
 
-export function MarkdownRenderer({ content, className = '' }: MarkdownRendererProps) {
-  if (!content) return null;
-
-  // Detect pure JSON output and render nicely highlighted
-  const trimmed = content.trim();
-  if (
-    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-    (trimmed.startsWith('[') && trimmed.endsWith(']'))
-  ) {
-    try {
-      const pretty = JSON.stringify(JSON.parse(trimmed), null, 2);
-      return <CodeBlockCard lang="json" code={pretty} />;
-    } catch {
-      // fall through to Markdown parsing
+export const MarkdownRenderer = React.memo(function MarkdownRenderer({
+  content,
+  className = '',
+}: MarkdownRendererProps) {
+  const parsed = useMemo(() => {
+    if (!content) return null;
+    const trimmed = content.trim();
+    if (
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ) {
+      try {
+        const pretty = JSON.stringify(JSON.parse(trimmed), null, 2);
+        return { kind: 'json' as const, pretty };
+      } catch {
+        // fall through to Markdown parsing
+      }
     }
-  }
+    return { kind: 'blocks' as const, blocks: parseMarkdownBlocks(content) };
+  }, [content]);
 
-  const blocks = parseMarkdownBlocks(content);
+  if (!parsed) return null;
+
+  if (parsed.kind === 'json') {
+    return <CodeBlockCard lang="json" code={parsed.pretty} />;
+  }
 
   return (
     <div className={`space-y-2 text-xs leading-relaxed text-slate-200 ${className}`}>
-      {blocks.map((block, idx) => {
+      {parsed.blocks.map((block, idx) => {
         switch (block.type) {
           case 'code':
             return <CodeBlockCard key={idx} lang={block.lang} code={block.code} />;
+
+          case 'hr':
+            return <hr key={idx} className="border-slate-800 my-2" />;
 
           case 'heading': {
             const size =
@@ -325,7 +419,9 @@ export function MarkdownRenderer({ content, className = '' }: MarkdownRendererPr
                 ? 'text-sm font-bold text-white pt-1'
                 : block.level === 2
                   ? 'text-[13px] font-semibold text-white pt-1'
-                  : 'text-xs font-semibold text-cyan-200 pt-0.5';
+                  : block.level === 3
+                    ? 'text-xs font-semibold text-cyan-200 pt-0.5'
+                    : 'text-xs font-medium text-slate-300 pt-0.5';
             return (
               <div key={idx} className={size}>
                 {renderInline(block.text)}
@@ -401,4 +497,4 @@ export function MarkdownRenderer({ content, className = '' }: MarkdownRendererPr
       })}
     </div>
   );
-}
+});

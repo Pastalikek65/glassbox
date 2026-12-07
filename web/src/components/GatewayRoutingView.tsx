@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   Coins,
@@ -27,6 +27,24 @@ export function GatewayRoutingView({
   const [chainSource, setChainSource] = useState('');
   const [chainTargets, setChainTargets] = useState('');
 
+  // Local drafts for numeric/text routing fields (commit on blur/Enter, never PATCH per keystroke)
+  const [maxRetriesDraft, setMaxRetriesDraft] = useState(String(routing.maxRetries));
+  const [retryDelayDraft, setRetryDelayDraft] = useState(String(routing.retryDelayMs));
+  const [thresholdDraft, setThresholdDraft] = useState(String(routing.smartCostThresholdTokens));
+  const [targetModelDraft, setTargetModelDraft] = useState(routing.smartCostTargetModel);
+
+  useEffect(() => {
+    setMaxRetriesDraft(String(routing.maxRetries));
+    setRetryDelayDraft(String(routing.retryDelayMs));
+    setThresholdDraft(String(routing.smartCostThresholdTokens));
+    setTargetModelDraft(routing.smartCostTargetModel);
+  }, [
+    routing.maxRetries,
+    routing.retryDelayMs,
+    routing.smartCostThresholdTokens,
+    routing.smartCostTargetModel,
+  ]);
+
   // Custom Pricing Override Form
   const [priceModel, setPriceModel] = useState('');
   const [priceProvider, setPriceProvider] = useState<Provider>('custom');
@@ -36,7 +54,37 @@ export function GatewayRoutingView({
   const [priceCtx, setPriceCtx] = useState('128000');
 
   const updateRouting = async (patch: Partial<GlassboxSettings['routing']>) => {
-    await onUpdateSettings({ routing: { ...routing, ...patch } });
+    try {
+      await onUpdateSettings({ routing: { ...routing, ...patch } });
+    } catch {
+      // handled by App toast
+    }
+  };
+
+  const commitNumberField = async (
+    draft: string,
+    field: 'maxRetries' | 'retryDelayMs' | 'smartCostThresholdTokens',
+    min: number,
+    max: number,
+    fallback: number,
+    setDraft: (v: string) => void,
+  ) => {
+    const parsed = Number(draft);
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(min, Math.min(max, Math.round(parsed)))
+      : fallback;
+    setDraft(String(clamped));
+    if (clamped !== routing[field]) {
+      await updateRouting({ [field]: clamped });
+    }
+  };
+
+  const commitTargetModel = async () => {
+    const clean = targetModelDraft.trim() || routing.smartCostTargetModel;
+    setTargetModelDraft(clean);
+    if (clean !== routing.smartCostTargetModel) {
+      await updateRouting({ smartCostTargetModel: clean });
+    }
   };
 
   const handleAddAlias = async (e: React.FormEvent) => {
@@ -81,28 +129,44 @@ export function GatewayRoutingView({
   const handleAddCustomPricing = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!priceModel.trim()) return;
+    const inNum = Number(priceIn);
+    const outNum = Number(priceOut);
+    const cachedNum = Number(priceCached);
+    const ctxNum = Number(priceCtx);
     const entry: CustomModelPricing = {
       provider: priceProvider,
-      inputPer1M: Number(priceIn) || 0,
-      outputPer1M: Number(priceOut) || 0,
-      cachedInputPer1M: Number(priceCached) || 0,
-      contextLimit: Number(priceCtx) || 128_000,
+      inputPer1M: Number.isFinite(inNum) && inNum >= 0 ? inNum : 0,
+      outputPer1M: Number.isFinite(outNum) && outNum >= 0 ? outNum : 0,
+      cachedInputPer1M: Number.isFinite(cachedNum) && cachedNum >= 0 ? cachedNum : 0,
+      contextLimit: Number.isFinite(ctxNum) && ctxNum >= 1024 ? Math.round(ctxNum) : 128_000,
     };
-    await onUpdateSettings({
-      customPricing: {
-        ...settings.customPricing,
-        [priceModel.trim()]: entry,
-      },
-    });
-    setPriceModel('');
-    onNotify('success', 'Custom model pricing saved', priceModel.trim());
+    const key = priceModel.trim();
+    try {
+      await onUpdateSettings({
+        customPricing: {
+          ...settings.customPricing,
+          [key]: entry,
+        },
+      });
+      setPriceModel('');
+      onNotify('success', 'Custom model pricing saved', key);
+    } catch {
+      // handled
+    }
   };
 
   const handleDeleteCustomPricing = async (modelKey: string) => {
     const next = { ...settings.customPricing };
     delete next[modelKey];
-    await onUpdateSettings({ customPricing: next });
+    try {
+      await onUpdateSettings({ customPricing: next });
+    } catch {
+      // handled
+    }
   };
+
+  const aliasEntries = Object.entries(routing.aliases);
+  const chainEntries = Object.entries(routing.fallbackChains);
 
   return (
     <div className="space-y-5">
@@ -119,6 +183,7 @@ export function GatewayRoutingView({
         </div>
 
         <button
+          type="button"
           onClick={() => updateRouting({ enabled: !routing.enabled })}
           className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
             routing.enabled
@@ -144,8 +209,23 @@ export function GatewayRoutingView({
                 type="number"
                 min={0}
                 max={4}
-                value={routing.maxRetries}
-                onChange={(e) => updateRouting({ maxRetries: Number(e.target.value) || 0 })}
+                value={maxRetriesDraft}
+                onChange={(e) => setMaxRetriesDraft(e.target.value)}
+                onBlur={() =>
+                  void commitNumberField(maxRetriesDraft, 'maxRetries', 0, 4, 0, setMaxRetriesDraft)
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    void commitNumberField(
+                      maxRetriesDraft,
+                      'maxRetries',
+                      0,
+                      4,
+                      0,
+                      setMaxRetriesDraft,
+                    );
+                  }
+                }}
                 className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
               />
             </div>
@@ -156,8 +236,30 @@ export function GatewayRoutingView({
                 min={50}
                 max={5000}
                 step={50}
-                value={routing.retryDelayMs}
-                onChange={(e) => updateRouting({ retryDelayMs: Number(e.target.value) || 300 })}
+                value={retryDelayDraft}
+                onChange={(e) => setRetryDelayDraft(e.target.value)}
+                onBlur={() =>
+                  void commitNumberField(
+                    retryDelayDraft,
+                    'retryDelayMs',
+                    50,
+                    5000,
+                    300,
+                    setRetryDelayDraft,
+                  )
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    void commitNumberField(
+                      retryDelayDraft,
+                      'retryDelayMs',
+                      50,
+                      5000,
+                      300,
+                      setRetryDelayDraft,
+                    );
+                  }
+                }}
                 className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
               />
             </div>
@@ -190,18 +292,42 @@ export function GatewayRoutingView({
                 type="number"
                 min={50}
                 max={4000}
-                value={routing.smartCostThresholdTokens}
-                onChange={(e) =>
-                  updateRouting({ smartCostThresholdTokens: Number(e.target.value) || 300 })
+                value={thresholdDraft}
+                onChange={(e) => setThresholdDraft(e.target.value)}
+                onBlur={() =>
+                  void commitNumberField(
+                    thresholdDraft,
+                    'smartCostThresholdTokens',
+                    50,
+                    4000,
+                    300,
+                    setThresholdDraft,
+                  )
                 }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    void commitNumberField(
+                      thresholdDraft,
+                      'smartCostThresholdTokens',
+                      50,
+                      4000,
+                      300,
+                      setThresholdDraft,
+                    );
+                  }
+                }}
                 className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
               />
             </div>
             <div>
               <label className="block text-slate-400 mb-1">Downgrade Target Model</label>
               <input
-                value={routing.smartCostTargetModel}
-                onChange={(e) => updateRouting({ smartCostTargetModel: e.target.value })}
+                value={targetModelDraft}
+                onChange={(e) => setTargetModelDraft(e.target.value)}
+                onBlur={() => void commitTargetModel()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void commitTargetModel();
+                }}
                 className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
               />
             </div>
@@ -219,26 +345,34 @@ export function GatewayRoutingView({
           <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
             Virtual Model Aliases
           </div>
-          <div className="space-y-1.5">
-            {Object.entries(routing.aliases).map(([alias, target]) => (
-              <div
-                key={alias}
-                className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono"
-              >
-                <div className="flex items-center gap-2">
-                  <span className="text-cyan-300">{alias}</span>
-                  <ArrowRight className="w-3 h-3 text-slate-600" />
-                  <span className="text-emerald-300">{target}</span>
-                </div>
-                <button
-                  onClick={() => handleRemoveAlias(alias)}
-                  className="text-slate-500 hover:text-rose-300 cursor-pointer"
+          {aliasEntries.length === 0 ? (
+            <div className="text-xs text-slate-500 py-3 text-center">
+              No virtual aliases configured yet (e.g. map <code className="text-cyan-300">fast</code> → <code className="text-emerald-300">gpt-4.1-mini</code>).
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {aliasEntries.map(([alias, target]) => (
+                <div
+                  key={alias}
+                  className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-cyan-300">{alias}</span>
+                    <ArrowRight className="w-3 h-3 text-slate-600" />
+                    <span className="text-emerald-300">{target}</span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={`Remove alias ${alias}`}
+                    onClick={() => handleRemoveAlias(alias)}
+                    className="text-slate-500 hover:text-rose-300 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <form onSubmit={handleAddAlias} className="flex gap-2 pt-1">
             <input
               value={aliasFrom}
@@ -254,6 +388,7 @@ export function GatewayRoutingView({
             />
             <button
               type="submit"
+              aria-label="Add model alias"
               className="px-3 py-1.5 rounded-lg bg-cyan-500/20 text-cyan-200 border border-cyan-500/35 text-xs font-medium hover:bg-cyan-500/30 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -266,30 +401,38 @@ export function GatewayRoutingView({
           <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
             Automatic Failover Chains
           </div>
-          <div className="space-y-1.5">
-            {Object.entries(routing.fallbackChains).map(([src, chain]) => (
-              <div
-                key={src}
-                className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono"
-              >
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-amber-300">{src}</span>
-                  {chain.map((m, i) => (
-                    <React.Fragment key={i}>
-                      <ArrowRight className="w-3 h-3 text-slate-600" />
-                      <span className="text-slate-200">{m}</span>
-                    </React.Fragment>
-                  ))}
-                </div>
-                <button
-                  onClick={() => handleRemoveChain(src)}
-                  className="text-slate-500 hover:text-rose-300 cursor-pointer shrink-0"
+          {chainEntries.length === 0 ? (
+            <div className="text-xs text-slate-500 py-3 text-center">
+              No fallback chains configured yet.
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {chainEntries.map(([src, chain]) => (
+                <div
+                  key={src}
+                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-amber-300">{src}</span>
+                    {chain.map((m, i) => (
+                      <React.Fragment key={i}>
+                        <ArrowRight className="w-3 h-3 text-slate-600" />
+                        <span className="text-slate-200">{m}</span>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={`Remove fallback chain for ${src}`}
+                    onClick={() => handleRemoveChain(src)}
+                    className="text-slate-500 hover:text-rose-300 cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <form onSubmit={handleAddFallbackChain} className="flex gap-2 pt-1">
             <input
               value={chainSource}
@@ -305,6 +448,7 @@ export function GatewayRoutingView({
             />
             <button
               type="submit"
+              aria-label="Add fallback chain"
               className="px-3 py-1.5 rounded-lg bg-cyan-500/20 text-cyan-200 border border-cyan-500/35 text-xs font-medium hover:bg-cyan-500/30 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -353,6 +497,8 @@ export function GatewayRoutingView({
                     </td>
                     <td className="px-2 py-2 text-right">
                       <button
+                        type="button"
+                        aria-label={`Delete custom pricing for ${key}`}
                         onClick={() => handleDeleteCustomPricing(key)}
                         className="text-slate-500 hover:text-rose-300 cursor-pointer"
                       >
@@ -366,7 +512,7 @@ export function GatewayRoutingView({
           </div>
         )}
 
-        <form onSubmit={handleAddCustomPricing} className="grid grid-cols-2 sm:grid-cols-7 gap-2 items-end text-xs">
+        <form onSubmit={handleAddCustomPricing} className="grid grid-cols-2 sm:grid-cols-8 gap-2 items-end text-xs">
           <div className="col-span-2">
             <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
               Model ID / Prefix
@@ -401,6 +547,7 @@ export function GatewayRoutingView({
             </label>
             <input
               type="number"
+              min="0"
               step="0.01"
               value={priceIn}
               onChange={(e) => setPriceIn(e.target.value)}
@@ -415,6 +562,7 @@ export function GatewayRoutingView({
             </label>
             <input
               type="number"
+              min="0"
               step="0.01"
               value={priceOut}
               onChange={(e) => setPriceOut(e.target.value)}
@@ -429,11 +577,27 @@ export function GatewayRoutingView({
             </label>
             <input
               type="number"
+              min="0"
               step="0.01"
               value={priceCached}
               onChange={(e) => setPriceCached(e.target.value)}
               placeholder="0.25"
               title="Cached Input USD per 1M tokens"
+              className="w-full px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+              Context Tok
+            </label>
+            <input
+              type="number"
+              min="1024"
+              step="1024"
+              value={priceCtx}
+              onChange={(e) => setPriceCtx(e.target.value)}
+              placeholder="128000"
+              title="Context window limit in tokens"
               className="w-full px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
             />
           </div>

@@ -1,12 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Ban,
   Bug,
+  CheckCircle2,
   PauseCircle,
   Play,
   Plus,
+  RotateCcw,
   Sparkles,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import type {
@@ -25,6 +29,89 @@ interface BreakpointsViewProps {
   onNotify: (tone: 'info' | 'success' | 'warn' | 'error', title: string, detail?: string) => void;
 }
 
+interface PendingDraft {
+  bodyDraft: string;
+  mockDraft: string;
+  mockStatusCode: number;
+}
+
+function buildProviderMockTemplate(pending: PendingBreakpoint): unknown {
+  const text = 'Mocked response injected live from Glassbox Breakpoint Debugger.';
+  if (pending.provider === 'anthropic') {
+    return {
+      id: `msg_mock_${pending.traceId}`,
+      type: 'message',
+      role: 'assistant',
+      model: pending.model,
+      content: [{ type: 'text', text }],
+      stop_reason: 'end_turn',
+      stop_sequence: null,
+      usage: { input_tokens: 24, output_tokens: 14 },
+    };
+  }
+  if (pending.provider === 'gemini') {
+    return {
+      candidates: [
+        {
+          index: 0,
+          content: { role: 'model', parts: [{ text }] },
+          finishReason: 'STOP',
+        },
+      ],
+      usageMetadata: {
+        promptTokenCount: 24,
+        candidatesTokenCount: 14,
+        totalTokenCount: 38,
+      },
+      modelVersion: pending.model,
+    };
+  }
+  if (pending.provider === 'ollama') {
+    return {
+      model: pending.model,
+      created_at: new Date().toISOString(),
+      message: { role: 'assistant', content: text },
+      done: true,
+      prompt_eval_count: 24,
+      eval_count: 14,
+    };
+  }
+  if (pending.provider === 'mcp') {
+    const reqObj =
+      pending.requestBody && typeof pending.requestBody === 'object'
+        ? (pending.requestBody as Record<string, unknown>)
+        : {};
+    return {
+      jsonrpc: '2.0',
+      id: reqObj.id ?? 1,
+      result: {
+        content: [{ type: 'text', text }],
+      },
+    };
+  }
+  return {
+    id: `mock_${pending.traceId}`,
+    object: 'chat.completion',
+    model: pending.model,
+    choices: [
+      {
+        index: 0,
+        message: { role: 'assistant', content: text },
+        finish_reason: 'stop',
+      },
+    ],
+    usage: { prompt_tokens: 24, completion_tokens: 14, total_tokens: 38 },
+  };
+}
+
+function buildInitialDraft(p: PendingBreakpoint): PendingDraft {
+  return {
+    bodyDraft: JSON.stringify(p.requestBody ?? {}, null, 2),
+    mockDraft: JSON.stringify(buildProviderMockTemplate(p), null, 2),
+    mockStatusCode: 200,
+  };
+}
+
 export function BreakpointsView({
   settings,
   pending,
@@ -34,6 +121,12 @@ export function BreakpointsView({
 }: BreakpointsViewProps) {
   const bp = settings.breakpoints;
 
+  // Debounced/blur-saved timeout draft (prevents PATCH-per-keystroke snap-back)
+  const [timeoutDraft, setTimeoutDraft] = useState(String(bp.timeoutSec));
+  useEffect(() => {
+    setTimeoutDraft(String(bp.timeoutSec));
+  }, [bp.timeoutSec]);
+
   // New Rule Form
   const [ruleName, setRuleName] = useState('');
   const [ruleProvider, setRuleProvider] = useState<Provider | 'all'>('all');
@@ -41,62 +134,135 @@ export function BreakpointsView({
   const [agentContains, setAgentContains] = useState('');
   const [toolNameContains, setToolNameContains] = useState('');
 
-  // Active Pending Editor
+  // Active Pending Editor with per-breakpoint draft persistence
   const [selectedPendingId, setSelectedPendingId] = useState<string | null>(
     pending[0]?.id ?? null,
   );
-  const [bodyDraft, setBodyDraft] = useState('');
-  const [mockDraft, setMockDraft] = useState('');
+  const [draftsById, setDraftsById] = useState<Record<string, PendingDraft>>({});
   const [mockMode, setMockMode] = useState(false);
-  const [jsonError, setJsonError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [resolving, setResolving] = useState(false);
   const [nowMs, setNowMs] = useState(Date.now());
+  const expiredRefreshIdsRef = useRef<Set<string>>(new Set());
 
+  // Only tick countdown timer while breakpoints are actually paused
   useEffect(() => {
+    if (pending.length === 0) return;
+    setNowMs(Date.now());
     const t = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(t);
-  }, []);
+  }, [pending.length]);
 
+  // Auto-refresh pending queue once when an item's countdown hits 0
   useEffect(() => {
+    if (pending.length === 0) {
+      expiredRefreshIdsRef.current.clear();
+      return;
+    }
+    let needsRefresh = false;
+    for (const p of pending) {
+      const rem = new Date(p.expiresAt).getTime() - nowMs;
+      if (rem <= 0 && !expiredRefreshIdsRef.current.has(p.id)) {
+        expiredRefreshIdsRef.current.add(p.id);
+        needsRefresh = true;
+      }
+    }
+    if (needsRefresh) {
+      onRefreshPending();
+    }
+  }, [pending, nowMs, onRefreshPending]);
+
+  // Sync selected pending ID and prune drafts for resolved items
+  useEffect(() => {
+    const activeIds = new Set(pending.map((p) => p.id));
+    setDraftsById((prev) => {
+      let changed = false;
+      const next: Record<string, PendingDraft> = {};
+      for (const p of pending) {
+        if (prev[p.id]) {
+          next[p.id] = prev[p.id]!;
+        } else {
+          next[p.id] = buildInitialDraft(p);
+          changed = true;
+        }
+      }
+      for (const existingId of Object.keys(prev)) {
+        if (!activeIds.has(existingId)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+
     if (pending.length === 0) {
       setSelectedPendingId(null);
       return;
     }
-    if (!selectedPendingId || !pending.some((p) => p.id === selectedPendingId)) {
+    if (!selectedPendingId || !activeIds.has(selectedPendingId)) {
       setSelectedPendingId(pending[0]!.id);
     }
   }, [pending, selectedPendingId]);
 
   const activePending = pending.find((p) => p.id === selectedPendingId) ?? null;
+  const activeDraft: PendingDraft | null = activePending
+    ? draftsById[activePending.id] ?? buildInitialDraft(activePending)
+    : null;
 
-  useEffect(() => {
+  const updateActiveDraft = (patch: Partial<PendingDraft>) => {
+    if (!activePending || !activeDraft) return;
+    setActionError(null);
+    setDraftsById((prev) => ({
+      ...prev,
+      [activePending.id]: { ...activeDraft, ...patch },
+    }));
+  };
+
+  // Live JSON syntax validation on active editor tab
+  const liveJsonCheck = useMemo(() => {
+    if (!activeDraft) return { valid: true as const, error: null as string | null };
+    const text = mockMode ? activeDraft.mockDraft : activeDraft.bodyDraft;
+    try {
+      JSON.parse(text);
+      return { valid: true as const, error: null as string | null };
+    } catch (err) {
+      return { valid: false as const, error: (err as Error).message };
+    }
+  }, [activeDraft, mockMode]);
+
+  const commitTimeout = async () => {
+    const parsed = Math.max(10, Math.min(600, Math.round(Number(timeoutDraft) || 120)));
+    setTimeoutDraft(String(parsed));
+    if (parsed !== bp.timeoutSec) {
+      try {
+        await onUpdateSettings({ breakpoints: { ...bp, timeoutSec: parsed } });
+      } catch {
+        setTimeoutDraft(String(bp.timeoutSec));
+      }
+    }
+  };
+
+  const handleFormatJson = () => {
+    if (!activeDraft) return;
+    const key = mockMode ? 'mockDraft' : 'bodyDraft';
+    try {
+      const formatted = JSON.stringify(JSON.parse(activeDraft[key]), null, 2);
+      updateActiveDraft({ [key]: formatted });
+    } catch (err) {
+      setActionError(`Cannot format invalid JSON: ${(err as Error).message}`);
+    }
+  };
+
+  const handleResetDraft = () => {
     if (!activePending) return;
-    setBodyDraft(JSON.stringify(activePending.requestBody ?? {}, null, 2));
-    setMockDraft(
-      JSON.stringify(
-        {
-          id: `mock_${activePending.traceId}`,
-          object: 'chat.completion',
-          model: activePending.model,
-          choices: [
-            {
-              index: 0,
-              message: {
-                role: 'assistant',
-                content: 'Mocked response injected live from Glassbox Breakpoint Debugger.',
-              },
-              finish_reason: 'stop',
-            },
-          ],
-          usage: { prompt_tokens: 24, completion_tokens: 14, total_tokens: 38 },
-        },
-        null,
-        2,
-      ),
-    );
-    setJsonError(null);
-    setMockMode(false);
-  }, [activePending?.id]);
+    if (mockMode) {
+      updateActiveDraft({
+        mockDraft: JSON.stringify(buildProviderMockTemplate(activePending), null, 2),
+        mockStatusCode: 200,
+      });
+    } else {
+      updateActiveDraft({
+        bodyDraft: JSON.stringify(activePending.requestBody ?? {}, null, 2),
+      });
+    }
+  };
 
   const handleAddRule = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -110,49 +276,62 @@ export function BreakpointsView({
       agentContains: agentContains.trim(),
       toolNameContains: toolNameContains.trim(),
     };
-    await onUpdateSettings({
-      breakpoints: {
-        ...bp,
-        enabled: true,
-        rules: [...bp.rules, nextRule],
-      },
-    });
-    setRuleName('');
-    setModelContains('');
-    setAgentContains('');
-    setToolNameContains('');
-    onNotify('success', 'Breakpoint rule added', nextRule.name);
+    try {
+      await onUpdateSettings({
+        breakpoints: {
+          ...bp,
+          enabled: true,
+          rules: [...bp.rules, nextRule],
+        },
+      });
+      setRuleName('');
+      setModelContains('');
+      setAgentContains('');
+      setToolNameContains('');
+      onNotify('success', 'Breakpoint rule added', nextRule.name);
+    } catch {
+      // error toast handled by App
+    }
   };
 
   const handleToggleRule = async (id: string) => {
-    await onUpdateSettings({
-      breakpoints: {
-        ...bp,
-        rules: bp.rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)),
-      },
-    });
+    try {
+      await onUpdateSettings({
+        breakpoints: {
+          ...bp,
+          rules: bp.rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)),
+        },
+      });
+    } catch {
+      // handled
+    }
   };
 
   const handleDeleteRule = async (id: string) => {
-    await onUpdateSettings({
-      breakpoints: {
-        ...bp,
-        rules: bp.rules.filter((r) => r.id !== id),
-      },
-    });
+    try {
+      await onUpdateSettings({
+        breakpoints: {
+          ...bp,
+          rules: bp.rules.filter((r) => r.id !== id),
+        },
+      });
+    } catch {
+      // handled
+    }
   };
 
   const handleResolve = async (action: 'resume' | 'mock' | 'abort') => {
-    if (!activePending) return;
-    setJsonError(null);
+    if (!activePending || !activeDraft) return;
+    setActionError(null);
     setResolving(true);
     try {
       if (action === 'resume') {
         let modifiedBody: unknown;
         try {
-          modifiedBody = JSON.parse(bodyDraft);
+          modifiedBody = JSON.parse(activeDraft.bodyDraft);
         } catch (err) {
-          setJsonError(`Invalid Request JSON: ${(err as Error).message}`);
+          setActionError(`Invalid Request JSON: ${(err as Error).message}`);
+          setMockMode(false);
           return;
         }
         await api.resolveBreakpoint(activePending.id, { action: 'resume', modifiedBody });
@@ -160,17 +339,22 @@ export function BreakpointsView({
       } else if (action === 'mock') {
         let mockBody: unknown;
         try {
-          mockBody = JSON.parse(mockDraft);
+          mockBody = JSON.parse(activeDraft.mockDraft);
         } catch (err) {
-          setJsonError(`Invalid Mock JSON: ${(err as Error).message}`);
+          setActionError(`Invalid Mock JSON: ${(err as Error).message}`);
+          setMockMode(true);
           return;
         }
         await api.resolveBreakpoint(activePending.id, {
           action: 'mock',
-          mockStatusCode: 200,
+          mockStatusCode: activeDraft.mockStatusCode,
           mockBody,
         });
-        onNotify('info', 'Injected mock response', activePending.traceId);
+        onNotify(
+          'info',
+          `Injected mock response (HTTP ${activeDraft.mockStatusCode})`,
+          activePending.traceId,
+        );
       } else {
         await api.resolveBreakpoint(activePending.id, {
           action: 'abort',
@@ -179,6 +363,11 @@ export function BreakpointsView({
         });
         onNotify('warn', 'In-flight request aborted', activePending.traceId);
       }
+      onRefreshPending();
+    } catch (err) {
+      const msg = (err as Error).message;
+      setActionError(msg);
+      onNotify('error', 'Failed to resolve breakpoint', msg);
       onRefreshPending();
     } finally {
       setResolving(false);
@@ -195,31 +384,37 @@ export function BreakpointsView({
             Interactive In-Flight Breakpoints
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Pause live LLM requests before they hit upstream providers, mutate prompts/model/tool args on the fly, inject mock responses, or abort.
+            Pause live LLM requests before they hit upstream providers, mutate prompts/model/tool args on the fly, inject provider-formatted mock responses, or abort.
           </p>
         </div>
 
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-4">
           <div className="flex items-center gap-2 text-xs">
-            <span className="text-slate-400">Auto-Resume Timeout:</span>
+            <label htmlFor="bp-timeout-sec" className="text-slate-400">
+              Auto-Resume Timeout:
+            </label>
             <input
+              id="bp-timeout-sec"
               type="number"
               min={10}
               max={600}
-              value={bp.timeoutSec}
-              onChange={(e) =>
-                onUpdateSettings({
-                  breakpoints: { ...bp, timeoutSec: Number(e.target.value) || 120 },
-                })
-              }
+              value={timeoutDraft}
+              onChange={(e) => setTimeoutDraft(e.target.value)}
+              onBlur={() => void commitTimeout()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void commitTimeout();
+              }}
               className="w-20 px-2 py-1 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
             />
             <span className="text-slate-500">sec</span>
           </div>
 
           <button
+            type="button"
             onClick={() =>
-              onUpdateSettings({ breakpoints: { ...bp, enabled: !bp.enabled } })
+              void onUpdateSettings({ breakpoints: { ...bp, enabled: !bp.enabled } }).catch(
+                () => undefined,
+              )
             }
             className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
               bp.enabled
@@ -256,7 +451,8 @@ export function BreakpointsView({
               No requests currently paused. Arm breakpoints and enable a rule below to intercept matching LLM traffic live.
             </div>
             <div className="text-[11px] font-mono text-slate-500">
-              Tip: Send traffic via <span className="text-cyan-400/90">glassbox wrap -- &lt;cmd&gt;</span> or <span className="text-cyan-400/90">POST {window.location.origin}/v1/chat/completions</span>
+              Tip: Send traffic via <span className="text-cyan-400/90">glassbox wrap -- &lt;cmd&gt;</span> or{' '}
+              <span className="text-cyan-400/90">POST {window.location.origin}/v1/chat/completions</span>
             </div>
           </div>
         ) : (
@@ -271,6 +467,7 @@ export function BreakpointsView({
                 return (
                   <button
                     key={p.id}
+                    type="button"
                     onClick={() => setSelectedPendingId(p.id)}
                     className={`w-full text-left rounded-xl border p-3 space-y-1.5 cursor-pointer ${
                       selected
@@ -280,7 +477,11 @@ export function BreakpointsView({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <ProviderBadge provider={p.provider} />
-                      <span className="font-mono text-[10px] text-rose-300">
+                      <span
+                        className={`font-mono text-[10px] ${
+                          remainSec <= 15 ? 'text-rose-400 font-bold' : 'text-rose-300'
+                        }`}
+                      >
                         {remainSec}s left
                       </span>
                     </div>
@@ -295,19 +496,19 @@ export function BreakpointsView({
               })}
             </div>
 
-            {activePending && (
+            {activePending && activeDraft && (
               <div className="lg:col-span-8 rounded-xl border border-rose-500/30 bg-[#080c14] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs">
+                  <div className="text-xs flex items-center gap-2 flex-wrap">
                     <span className="font-mono text-rose-300 font-semibold">
                       {activePending.method} {activePending.endpoint}
                     </span>
-                    <span className="text-slate-500 ml-2 font-mono">
-                      ({activePending.traceId})
-                    </span>
+                    <span className="text-slate-500 font-mono">({activePending.traceId})</span>
+                    <ProviderBadge provider={activePending.provider} />
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button
+                      type="button"
                       onClick={() => setMockMode(false)}
                       className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer ${
                         !mockMode
@@ -318,6 +519,7 @@ export function BreakpointsView({
                       Edit Request JSON
                     </button>
                     <button
+                      type="button"
                       onClick={() => setMockMode(true)}
                       className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer ${
                         mockMode
@@ -325,47 +527,118 @@ export function BreakpointsView({
                           : 'bg-slate-900 text-slate-400 border border-slate-800'
                       }`}
                     >
-                      Mock Response JSON
+                      Mock Response ({activePending.provider})
                     </button>
                   </div>
                 </div>
 
-                {jsonError && (
+                {/* Live Validation & Editor Toolbar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-2">
+                    {liveJsonCheck.valid ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-mono">
+                        <CheckCircle2 className="w-3 h-3" />
+                        Valid JSON
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-rose-300 font-mono">
+                        <AlertCircle className="w-3 h-3" />
+                        Syntax Error
+                      </span>
+                    )}
+
+                    {mockMode && (
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-400">HTTP Status:</span>
+                        <select
+                          aria-label="Mock HTTP status code"
+                          value={activeDraft.mockStatusCode}
+                          onChange={(e) =>
+                            updateActiveDraft({ mockStatusCode: Number(e.target.value) })
+                          }
+                          className="px-2 py-0.5 rounded bg-slate-950 border border-slate-800 font-mono text-violet-200"
+                        >
+                          <option value={200}>200 OK</option>
+                          <option value={400}>400 Bad Request</option>
+                          <option value={429}>429 Rate Limit</option>
+                          <option value={500}>500 Server Error</option>
+                          <option value={503}>503 Overloaded</option>
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleFormatJson}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 cursor-pointer"
+                    >
+                      <Wand2 className="w-3 h-3 text-cyan-400" />
+                      Format
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleResetDraft}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Reset
+                    </button>
+                  </div>
+                </div>
+
+                {(!liveJsonCheck.valid || actionError) && (
                   <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-200 font-mono">
-                    {jsonError}
+                    {actionError || liveJsonCheck.error}
                   </div>
                 )}
 
                 <textarea
                   rows={12}
-                  value={mockMode ? mockDraft : bodyDraft}
+                  spellCheck={false}
+                  aria-label={mockMode ? 'Mock response JSON' : 'Request payload JSON'}
+                  value={mockMode ? activeDraft.mockDraft : activeDraft.bodyDraft}
                   onChange={(e) =>
-                    mockMode ? setMockDraft(e.target.value) : setBodyDraft(e.target.value)
+                    updateActiveDraft(
+                      mockMode ? { mockDraft: e.target.value } : { bodyDraft: e.target.value },
+                    )
                   }
                   className="w-full p-3 rounded-lg bg-[#05080f] border border-slate-800 font-mono text-xs text-cyan-100 focus:outline-none focus:border-cyan-500/50"
                 />
 
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   <button
+                    type="button"
                     disabled={resolving}
                     onClick={() => handleResolve('abort')}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-500/35 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-500/35 disabled:opacity-50 cursor-pointer"
                   >
                     <Ban className="w-3.5 h-3.5" />
                     Abort (499)
                   </button>
                   <button
-                    disabled={resolving}
+                    type="button"
+                    disabled={resolving || (mockMode && !liveJsonCheck.valid)}
                     onClick={() => handleResolve('mock')}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-violet-500/15 hover:bg-violet-500/25 text-violet-200 border border-violet-500/35 cursor-pointer"
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border disabled:opacity-50 cursor-pointer ${
+                      mockMode
+                        ? 'bg-violet-500 hover:bg-violet-400 text-slate-950 border-violet-400 font-semibold'
+                        : 'bg-violet-500/15 hover:bg-violet-500/25 text-violet-200 border-violet-500/35'
+                    }`}
                   >
                     <Sparkles className="w-3.5 h-3.5" />
-                    Return Mock Response
+                    Return Mock ({activeDraft.mockStatusCode})
                   </button>
                   <button
-                    disabled={resolving}
+                    type="button"
+                    disabled={resolving || (!mockMode && !liveJsonCheck.valid)}
                     onClick={() => handleResolve('resume')}
-                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer"
+                    className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 cursor-pointer ${
+                      !mockMode
+                        ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                        : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border border-emerald-500/35'
+                    }`}
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
                     Resume & Forward Upstream
@@ -398,6 +671,7 @@ export function BreakpointsView({
                         type="checkbox"
                         checked={r.enabled}
                         onChange={() => handleToggleRule(r.id)}
+                        aria-label={`Toggle rule ${r.name}`}
                         className="accent-rose-400 cursor-pointer"
                       />
                       <span className={r.enabled ? 'text-white' : 'text-slate-500 line-through'}>
@@ -426,6 +700,8 @@ export function BreakpointsView({
                     </div>
                   </div>
                   <button
+                    type="button"
+                    aria-label={`Delete rule ${r.name}`}
                     onClick={() => handleDeleteRule(r.id)}
                     className="p-1.5 rounded text-slate-500 hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer"
                   >

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -17,7 +17,7 @@ import {
   ShieldAlert,
   Sparkles,
 } from 'lucide-react';
-import { buildAuthorizedUrl } from '../lib/api';
+import { downloadAuthorizedFile } from '../lib/api';
 import type { ProxyMode, SessionSummary, TraceSummary } from '../lib/types';
 import type { NavTab } from './Layout';
 
@@ -41,6 +41,7 @@ interface CommandPaletteProps {
   onSwitchMode: (mode: ProxyMode) => void;
   onSeedDemo: () => void;
   onOpenSettings: () => void;
+  onNotify?: (tone: 'info' | 'success' | 'warn' | 'error', title: string, detail?: string) => void;
 }
 
 export function CommandPalette({
@@ -54,9 +55,11 @@ export function CommandPalette({
   onSwitchMode,
   onSeedDemo,
   onOpenSettings,
+  onNotify,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (open) {
@@ -66,6 +69,12 @@ export function CommandPalette({
   }, [open]);
 
   const actions = useMemo<CommandAction[]>(() => {
+    const triggerExport = (format: 'otlp' | 'html', filename: string) => {
+      void downloadAuthorizedFile(`/api/export?format=${format}`, filename).catch((err) => {
+        onNotify?.('error', 'Export failed', (err as Error).message);
+      });
+    };
+
     const base: CommandAction[] = [
       { id: 'nav_traces', group: 'Views', label: 'Go to Live Traces', icon: Activity, run: () => onNavigate('traces') },
       { id: 'nav_sessions', group: 'Views', label: 'Go to Agent Sessions Waterfall & DAG', icon: GitBranch, run: () => onNavigate('sessions') },
@@ -89,22 +98,18 @@ export function CommandPalette({
         group: 'Export',
         label: 'Download OpenTelemetry OTLP JSON',
         icon: Download,
-        run: () => {
-          window.location.href = buildAuthorizedUrl('/api/export?format=otlp');
-        },
+        run: () => triggerExport('otlp', 'glassbox-traces-otlp.json'),
       },
       {
         id: 'act_html',
         group: 'Export',
         label: 'Download Standalone HTML Report',
         icon: Download,
-        run: () => {
-          window.location.href = buildAuthorizedUrl('/api/export?format=html');
-        },
+        run: () => triggerExport('html', 'glassbox-report.html'),
       },
     ];
 
-    for (const s of sessions.slice(0, 6)) {
+    for (const s of sessions.slice(0, 8)) {
       base.push({
         id: `sess_${s.sessionId}`,
         group: 'Sessions',
@@ -115,7 +120,7 @@ export function CommandPalette({
       });
     }
 
-    for (const t of traces.slice(0, 10)) {
+    for (const t of traces.slice(0, 12)) {
       base.push({
         id: `tr_${t.id}`,
         group: 'Recent Traces',
@@ -136,6 +141,7 @@ export function CommandPalette({
     onSwitchMode,
     onSeedDemo,
     onOpenSettings,
+    onNotify,
   ]);
 
   const filtered = useMemo(() => {
@@ -154,6 +160,10 @@ export function CommandPalette({
   useEffect(() => {
     setCursor(0);
   }, [query]);
+
+  useEffect(() => {
+    itemRefs.current[cursor]?.scrollIntoView({ block: 'nearest' });
+  }, [cursor]);
 
   if (!open) return null;
 
@@ -176,6 +186,9 @@ export function CommandPalette({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command palette"
       className="fixed inset-0 z-[70] flex items-start justify-center pt-[12vh] bg-black/75 backdrop-blur-xs p-4"
       onClick={onClose}
     >
@@ -190,6 +203,7 @@ export function CommandPalette({
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label="Search commands, views, sessions, or traces"
             placeholder="Jump to view, trace, session, mode, or export..."
             className="flex-1 bg-transparent text-sm text-white placeholder:text-slate-500 focus:outline-none"
           />
@@ -198,7 +212,7 @@ export function CommandPalette({
           </kbd>
         </div>
 
-        <div className="max-h-80 overflow-y-auto py-1.5">
+        <div role="listbox" className="max-h-80 overflow-y-auto py-1.5">
           {filtered.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs text-slate-500">
               No matching commands or traces.
@@ -210,6 +224,12 @@ export function CommandPalette({
               return (
                 <button
                   key={item.id}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
                   onMouseEnter={() => setCursor(idx)}
                   onClick={() => {
                     item.run();

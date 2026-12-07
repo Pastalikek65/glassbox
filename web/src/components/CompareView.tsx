@@ -29,6 +29,7 @@ export function CompareView({
   const [diff, setDiff] = useState<ReplayDiffResult | null>(null);
   const [viewMode, setViewMode] = useState<'split' | 'unified'>('split');
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialLeftId) setLeftId(initialLeftId);
@@ -46,10 +47,17 @@ export function CompareView({
     if (!leftId || !rightId) return;
     let cancelled = false;
     setLoading(true);
+    setError(null);
     api
       .compareTraces(leftId, rightId)
       .then((res) => {
         if (!cancelled) setDiff(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDiff(null);
+          setError((err as Error).message || 'Failed to compute trace diff');
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -134,9 +142,17 @@ export function CompareView({
         </div>
       </div>
 
-      {loading || !diff ? (
+      {error ? (
+        <div className="rounded-xl border border-rose-500/35 bg-rose-950/20 p-8 text-center text-xs text-rose-200 font-mono">
+          {error}
+        </div>
+      ) : loading || !diff ? (
         <div className="rounded-xl border border-slate-800 bg-[#0c1018] p-12 text-center text-sm text-slate-400">
-          {traces.length === 0 ? 'No traces available to compare.' : 'Computing trace comparison...'}
+          {traces.length === 0
+            ? 'No traces available to compare.'
+            : loading
+              ? 'Computing trace comparison...'
+              : 'Select two traces above to compare.'}
         </div>
       ) : (
         <>
@@ -144,19 +160,19 @@ export function CompareView({
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
             <DeltaCard
               label="Cost Delta (B - A)"
-              value={`${diff.stats.costDeltaUsd >= 0 ? '+' : ''}${formatUsd(diff.stats.costDeltaUsd)}`}
+              value={`${diff.stats.costDeltaUsd > 0 ? '+' : ''}${formatUsd(diff.stats.costDeltaUsd)}`}
               sub={`${formatUsd(diff.baseTrace.costUsd)} vs ${formatUsd(diff.replayedTrace.costUsd)}`}
               favorable={diff.stats.costDeltaUsd <= 0}
             />
             <DeltaCard
               label="Latency Delta"
-              value={`${diff.stats.latencyDeltaMs >= 0 ? '+' : ''}${formatDuration(diff.stats.latencyDeltaMs)}`}
+              value={`${diff.stats.latencyDeltaMs > 0 ? '+' : ''}${formatDuration(diff.stats.latencyDeltaMs)}`}
               sub={`${formatDuration(diff.baseTrace.durationMs)} vs ${formatDuration(diff.replayedTrace.durationMs)}`}
               favorable={diff.stats.latencyDeltaMs <= 0}
             />
             <DeltaCard
               label="Token Delta"
-              value={`${diff.stats.tokenDelta >= 0 ? '+' : ''}${formatTokens(diff.stats.tokenDelta)}`}
+              value={`${diff.stats.tokenDelta > 0 ? '+' : ''}${formatTokens(diff.stats.tokenDelta)}`}
               sub={`${formatTokens(diff.baseTrace.totalTokens)} vs ${formatTokens(diff.replayedTrace.totalTokens)}`}
               favorable={diff.stats.tokenDelta <= 0}
             />
@@ -183,7 +199,12 @@ export function CompareView({
                   <span className="text-slate-500">{diff.baseTrace.outputTokens} tok</span>
                 </div>
                 <pre className="p-4 text-xs text-slate-200 whitespace-pre-wrap break-words font-mono max-h-[420px] overflow-y-auto leading-relaxed">
-                  {diff.baseTrace.outputText || diff.baseTrace.errorMessage || '(No text output)'}
+                  {diff.baseTrace.outputText ||
+                    (diff.baseTrace.outputToolCalls.length > 0
+                      ? JSON.stringify(diff.baseTrace.outputToolCalls, null, 2)
+                      : null) ||
+                    diff.baseTrace.errorMessage ||
+                    '(No text output)'}
                 </pre>
               </div>
 
@@ -194,6 +215,9 @@ export function CompareView({
                 </div>
                 <pre className="p-4 text-xs text-slate-200 whitespace-pre-wrap break-words font-mono max-h-[420px] overflow-y-auto leading-relaxed">
                   {diff.replayedTrace.outputText ||
+                    (diff.replayedTrace.outputToolCalls.length > 0
+                      ? JSON.stringify(diff.replayedTrace.outputToolCalls, null, 2)
+                      : null) ||
                     diff.replayedTrace.errorMessage ||
                     '(No text output)'}
                 </pre>

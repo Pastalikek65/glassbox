@@ -18,7 +18,12 @@ export function ToastStack({
   if (toasts.length === 0) return null;
 
   return (
-    <div className="fixed bottom-4 right-4 z-[60] flex flex-col gap-2 w-80 max-w-[calc(100vw-2rem)] pointer-events-none">
+    <div
+      role="region"
+      aria-live="polite"
+      aria-label="Notifications"
+      className="fixed bottom-4 right-4 z-[60] flex flex-col gap-2 w-80 max-w-[calc(100vw-2rem)] pointer-events-none"
+    >
       {toasts.map((t) => {
         const toneStyles =
           t.tone === 'success'
@@ -60,6 +65,8 @@ export function ToastStack({
               )}
             </div>
             <button
+              type="button"
+              aria-label="Dismiss notification"
               onClick={() => onDismiss(t.id)}
               className="p-0.5 opacity-60 hover:opacity-100 cursor-pointer"
             >

@@ -54,6 +54,7 @@ export function TraceInspectorDrawer({
   const [showThinking, setShowThinking] = useState(true);
   const [snippetLang, setSnippetLang] = useState<SnippetLang>('curl');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [expandedToolIdx, setExpandedToolIdx] = useState<number | null>(null);
 
   const [notesDraft, setNotesDraft] = useState('');
   const [newTag, setNewTag] = useState('');
@@ -61,15 +62,34 @@ export function TraceInspectorDrawer({
 
   useEffect(() => {
     setNotesDraft(trace?.notes ?? '');
+    setNewTag('');
+    setExpandedToolIdx(null);
   }, [trace?.id, trace?.notes]);
+
+  // Close drawer on Escape
+  useEffect(() => {
+    if (!trace && !loading) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [trace, loading, onClose]);
 
   if (!trace && !loading) return null;
 
   const handleToggleStar = async () => {
     if (!trace) return;
-    const updated = await api.updateTraceMeta(trace.id, { starred: !trace.starred });
-    onUpdated(updated);
-    onNotify('info', updated.starred ? 'Trace bookmarked' : 'Bookmark removed');
+    try {
+      const updated = await api.updateTraceMeta(trace.id, { starred: !trace.starred });
+      onUpdated(updated);
+      onNotify('info', updated.starred ? 'Trace bookmarked' : 'Bookmark removed');
+    } catch (err) {
+      onNotify('error', 'Failed to update bookmark', (err as Error).message);
+    }
   };
 
   const handleSaveNotes = async () => {
@@ -79,6 +99,8 @@ export function TraceInspectorDrawer({
       const updated = await api.updateTraceMeta(trace.id, { notes: notesDraft });
       onUpdated(updated);
       onNotify('success', 'Trace notes saved');
+    } catch (err) {
+      onNotify('error', 'Failed to save notes', (err as Error).message);
     } finally {
       setSavingMeta(false);
     }
@@ -92,17 +114,25 @@ export function TraceInspectorDrawer({
       setNewTag('');
       return;
     }
-    const updated = await api.updateTraceMeta(trace.id, { tags: [...trace.tags, clean] });
-    onUpdated(updated);
-    setNewTag('');
+    try {
+      const updated = await api.updateTraceMeta(trace.id, { tags: [...trace.tags, clean] });
+      onUpdated(updated);
+      setNewTag('');
+    } catch (err) {
+      onNotify('error', 'Failed to add tag', (err as Error).message);
+    }
   };
 
   const handleRemoveTag = async (tag: string) => {
     if (!trace) return;
-    const updated = await api.updateTraceMeta(trace.id, {
-      tags: trace.tags.filter((t) => t !== tag),
-    });
-    onUpdated(updated);
+    try {
+      const updated = await api.updateTraceMeta(trace.id, {
+        tags: trace.tags.filter((t) => t !== tag),
+      });
+      onUpdated(updated);
+    } catch (err) {
+      onNotify('error', 'Failed to remove tag', (err as Error).message);
+    }
   };
 
   const handleSavePromptTemplate = async () => {
@@ -112,24 +142,33 @@ export function TraceInspectorDrawer({
       onNotify('warn', 'No prompt text available on this trace');
       return;
     }
-    await api.createPrompt({
-      name: `${trace.agentName} (${trace.model})`,
-      description: `Captured from trace ${trace.id}`,
-      tags: Array.from(new Set([trace.provider, ...trace.tags.slice(0, 3)])),
-      content,
-      model: trace.model,
-      temperature: trace.temperature,
-      commitMessage: `Imported from ${trace.id}`,
-    });
-    onNotify('success', 'Saved to Prompt Library', `${trace.agentName} (${trace.model})`);
+    try {
+      await api.createPrompt({
+        name: `${trace.agentName} (${trace.model})`,
+        description: `Captured from trace ${trace.id}`,
+        tags: Array.from(new Set([trace.provider, ...trace.tags.slice(0, 3)])),
+        content,
+        model: trace.model,
+        temperature: trace.temperature,
+        commitMessage: `Imported from ${trace.id}`,
+      });
+      onNotify('success', 'Saved to Prompt Library', `${trace.agentName} (${trace.model})`);
+    } catch (err) {
+      onNotify('error', 'Failed to save prompt template', (err as Error).message);
+    }
   };
 
   const handleDelete = async () => {
     if (!trace) return;
-    await api.deleteTrace(trace.id);
-    onNotify('info', `Deleted trace ${trace.id}`);
-    onDeleted();
-    onClose();
+    if (!window.confirm(`Delete trace ${trace.id}?`)) return;
+    try {
+      await api.deleteTrace(trace.id);
+      onNotify('info', `Deleted trace ${trace.id}`);
+      onDeleted();
+      onClose();
+    } catch (err) {
+      onNotify('error', 'Failed to delete trace', (err as Error).message);
+    }
   };
 
   const snippetText = trace ? generateTraceSnippet(trace, snippetLang) : '';
@@ -143,6 +182,9 @@ export function TraceInspectorDrawer({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={trace ? `Trace inspector for ${trace.id}` : 'Loading trace inspector'}
       className="fixed inset-0 z-40 flex justify-end bg-black/55 backdrop-blur-[1px]"
       onClick={onClose}
     >
@@ -173,6 +215,7 @@ export function TraceInspectorDrawer({
                   </span>
                   <span>&middot;</span>
                   <button
+                    type="button"
                     onClick={() => {
                       onClose();
                       onOpenSession(trace.sessionId);
@@ -189,7 +232,9 @@ export function TraceInspectorDrawer({
 
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
+                  type="button"
                   onClick={handleToggleStar}
+                  aria-label={trace.starred ? 'Remove bookmark' : 'Bookmark trace'}
                   title={trace.starred ? 'Remove bookmark' : 'Bookmark trace'}
                   className={`p-1.5 rounded-lg border cursor-pointer ${
                     trace.starred
@@ -200,13 +245,16 @@ export function TraceInspectorDrawer({
                   <Star className={`w-4 h-4 ${trace.starred ? 'fill-current' : ''}`} />
                 </button>
                 <button
+                  type="button"
                   onClick={handleSavePromptTemplate}
+                  aria-label="Save System Prompt to Library"
                   title="Save System Prompt to Library"
                   className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-cyan-300 cursor-pointer"
                 >
                   <BookMarked className="w-4 h-4" />
                 </button>
                 <button
+                  type="button"
                   onClick={() => {
                     onClose();
                     onOpenReplay(trace.id);
@@ -217,14 +265,18 @@ export function TraceInspectorDrawer({
                   Replay
                 </button>
                 <button
+                  type="button"
                   onClick={handleDelete}
+                  aria-label="Delete trace"
                   title="Delete trace"
                   className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-rose-300 cursor-pointer"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
                 <button
+                  type="button"
                   onClick={onClose}
+                  aria-label="Close trace inspector"
                   className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-white cursor-pointer"
                 >
                   <X className="w-4 h-4" />
@@ -233,7 +285,7 @@ export function TraceInspectorDrawer({
             </div>
 
             {/* Metric Strip */}
-            <div className="px-5 py-2.5 border-b border-slate-800/80 bg-slate-950/60 grid grid-cols-5 gap-2 text-xs font-mono shrink-0">
+            <div className="px-5 py-2.5 border-b border-slate-800/80 bg-slate-950/60 grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono shrink-0">
               <div>
                 <div className="text-[10px] text-slate-500 uppercase">Cost</div>
                 <div className="text-emerald-300 font-semibold">{formatUsd(trace.costUsd)}</div>
@@ -251,7 +303,7 @@ export function TraceInspectorDrawer({
               <div>
                 <div className="text-[10px] text-slate-500 uppercase">TTFT / TPS</div>
                 <div className="text-cyan-300">
-                  {trace.ttftMs ? `${trace.ttftMs}ms` : '—'}
+                  {trace.ttftMs !== null ? `${trace.ttftMs}ms` : '—'}
                   {trace.tps ? ` · ${trace.tps}/s` : ''}
                 </div>
               </div>
@@ -262,8 +314,8 @@ export function TraceInspectorDrawer({
             </div>
 
             {/* Sub-Tabs */}
-            <div className="px-5 pt-2.5 border-b border-slate-800/80 flex items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-1">
+            <div className="px-5 pt-2.5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-1 overflow-x-auto">
                 {(
                   [
                     ['conversation', 'Conversation', Terminal],
@@ -274,8 +326,9 @@ export function TraceInspectorDrawer({
                 ).map(([id, label, Icon]) => (
                   <button
                     key={id}
+                    type="button"
                     onClick={() => setTab(id)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
                       tab === id
                         ? 'border-cyan-400 text-cyan-200'
                         : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -289,6 +342,7 @@ export function TraceInspectorDrawer({
 
               {tab === 'conversation' && (
                 <button
+                  type="button"
                   onClick={() => setRenderMarkdown(!renderMarkdown)}
                   className="mb-1.5 px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] font-mono text-slate-300 hover:border-cyan-500/40 cursor-pointer"
                 >
@@ -324,6 +378,8 @@ export function TraceInspectorDrawer({
                         >
                           #{t}
                           <button
+                            type="button"
+                            aria-label={`Remove tag ${t}`}
                             onClick={() => handleRemoveTag(t)}
                             className="text-slate-500 hover:text-rose-300 cursor-pointer"
                           >
@@ -335,12 +391,14 @@ export function TraceInspectorDrawer({
                         <input
                           value={newTag}
                           onChange={(e) => setNewTag(e.target.value)}
+                          aria-label="Add trace tag"
                           placeholder="+ add tag"
                           className="w-24 px-2 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-[10px] font-mono text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/40"
                         />
                         {newTag.trim() && (
                           <button
                             type="submit"
+                            aria-label="Submit tag"
                             className="p-0.5 rounded-full bg-cyan-500/20 text-cyan-300 cursor-pointer"
                           >
                             <Plus className="w-3 h-3" />
@@ -352,10 +410,12 @@ export function TraceInspectorDrawer({
                       <input
                         value={notesDraft}
                         onChange={(e) => setNotesDraft(e.target.value)}
+                        aria-label="Engineering investigation note"
                         placeholder="Add engineering investigation note..."
                         className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-cyan-500/40"
                       />
                       <button
+                        type="button"
                         onClick={handleSaveNotes}
                         disabled={savingMeta || notesDraft === trace.notes}
                         className="px-3 py-1 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-cyan-200 disabled:opacity-40 cursor-pointer"
@@ -434,6 +494,7 @@ export function TraceInspectorDrawer({
                   {trace.outputThinking && (
                     <div className="rounded-xl border border-fuchsia-500/25 bg-fuchsia-950/10 p-3.5 space-y-2">
                       <button
+                        type="button"
                         onClick={() => setShowThinking(!showThinking)}
                         className="w-full flex items-center justify-between text-[11px] font-mono font-semibold uppercase text-fuchsia-300 cursor-pointer"
                       >
@@ -563,6 +624,59 @@ export function TraceInspectorDrawer({
                     })()}
                   </div>
 
+                  {/* Tool Schema Definitions */}
+                  {trace.tools.length > 0 && (
+                    <div className="rounded-xl border border-slate-800 bg-[#0c111b] p-4 space-y-2.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-white flex items-center gap-1.5">
+                          <Wrench className="w-3.5 h-3.5 text-amber-400" />
+                          Attached Tool Schemas ({trace.tools.length})
+                        </span>
+                        <span className="font-mono text-[11px] text-amber-300">
+                          {formatTokens(trace.contextBreakdown.toolSchemaTokens)} tok
+                        </span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {trace.tools.map((tool, idx) => {
+                          const expanded = expandedToolIdx === idx;
+                          return (
+                            <div
+                              key={`${tool.name}-${idx}`}
+                              className="rounded-lg border border-slate-800 bg-slate-950/70 overflow-hidden"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => setExpandedToolIdx(expanded ? null : idx)}
+                                className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-xs hover:bg-slate-900/60 cursor-pointer"
+                              >
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  {expanded ? (
+                                    <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                                  )}
+                                  <span className="font-mono font-semibold text-amber-300">
+                                    {tool.name}
+                                  </span>
+                                  {tool.description && (
+                                    <span className="text-slate-400 truncate">
+                                      — {tool.description}
+                                    </span>
+                                  )}
+                                </span>
+                              </button>
+                              {expanded && (
+                                <pre className="px-3 pb-2.5 pt-1 text-[11px] font-mono text-slate-300 border-t border-slate-800/80 overflow-x-auto max-h-48">
+                                  {JSON.stringify(tool.parameters ?? {}, null, 2)}
+                                </pre>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Redaction Summary */}
                   {trace.redactionCount > 0 && (
                     <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/15 p-3.5 text-xs flex items-center justify-between">
@@ -620,8 +734,8 @@ export function TraceInspectorDrawer({
 
               {tab === 'snippets' && (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex gap-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap gap-1.5">
                       {(
                         [
                           { id: 'curl', label: 'cURL' },
@@ -632,6 +746,7 @@ export function TraceInspectorDrawer({
                       ).map((lang) => (
                         <button
                           key={lang.id}
+                          type="button"
                           onClick={() => setSnippetLang(lang.id)}
                           className={`px-2.5 py-1 rounded-lg text-xs font-mono border cursor-pointer ${
                             snippetLang === lang.id
@@ -644,6 +759,7 @@ export function TraceInspectorDrawer({
                       ))}
                     </div>
                     <button
+                      type="button"
                       onClick={handleCopySnippet}
                       className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs bg-slate-800 hover:bg-slate-700 text-cyan-200 cursor-pointer"
                     >

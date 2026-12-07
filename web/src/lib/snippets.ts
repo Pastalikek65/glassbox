@@ -1,117 +1,287 @@
-import type { TraceRecord } from './types';
+import type { NormalizedMessage, ToolDefinition, TraceRecord } from './types';
 
 export type SnippetLang = 'curl' | 'openai_ts' | 'python' | 'anthropic_ts';
+
+function escapeSingleQuotedShell(value: string): string {
+  return value.replace(/'/g, `'\\''`);
+}
+
+function escapeDoubleQuotedShell(value: string): string {
+  return value.replace(/([\\"$`])/g, '\\$1');
+}
+
+function buildOpenAiMessages(trace: TraceRecord): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  if (trace.systemPrompt) {
+    out.push({ role: 'system', content: trace.systemPrompt });
+  }
+  for (const m of trace.messages) {
+    if (m.role === 'system') continue;
+    if (m.role === 'tool') {
+      out.push({
+        role: 'tool',
+        ...(m.toolCallId ? { tool_call_id: m.toolCallId } : {}),
+        content: m.content,
+      });
+    } else if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      out.push({
+        role: 'assistant',
+        content: m.content || null,
+        tool_calls: m.toolCalls.map((tc) => ({
+          id: tc.id,
+          type: 'function',
+          function: { name: tc.name, arguments: tc.arguments },
+        })),
+      });
+    } else {
+      out.push({ role: m.role, content: m.content });
+    }
+  }
+  if (out.filter((m) => m.role !== 'system').length === 0) {
+    out.push({ role: 'user', content: 'Hello from Glassbox!' });
+  }
+  return out;
+}
+
+function buildOpenAiTools(tools: ToolDefinition[]): Array<Record<string, unknown>> {
+  return tools.map((t) => ({
+    type: 'function',
+    function: {
+      name: t.name,
+      ...(t.description ? { description: t.description } : {}),
+      ...(t.parameters !== undefined ? { parameters: t.parameters } : { parameters: { type: 'object', properties: {} } }),
+    },
+  }));
+}
+
+function buildAnthropicMessages(messages: NormalizedMessage[]): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const m of messages) {
+    if (m.role === 'system') continue;
+    if (m.role === 'tool') {
+      out.push({
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: m.toolCallId || 'tool_call_1',
+            content: m.content,
+          },
+        ],
+      });
+    } else if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      const blocks: Array<Record<string, unknown>> = [];
+      if (m.content) blocks.push({ type: 'text', text: m.content });
+      for (const tc of m.toolCalls) {
+        let parsedInput: unknown = {};
+        try {
+          parsedInput = tc.parsedArguments ?? JSON.parse(tc.arguments || '{}');
+        } catch {
+          parsedInput = { raw: tc.arguments };
+        }
+        blocks.push({
+          type: 'tool_use',
+          id: tc.id,
+          name: tc.name,
+          input: parsedInput,
+        });
+      }
+      out.push({ role: 'assistant', content: blocks });
+    } else {
+      out.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
+    }
+  }
+  if (out.length === 0) {
+    out.push({ role: 'user', content: 'Hello from Glassbox!' });
+  }
+  return out;
+}
+
+function buildAnthropicTools(tools: ToolDefinition[]): Array<Record<string, unknown>> {
+  return tools.map((t) => ({
+    name: t.name,
+    ...(t.description ? { description: t.description } : {}),
+    input_schema: t.parameters ?? { type: 'object', properties: {} },
+  }));
+}
+
+function buildGeminiBody(trace: TraceRecord): Record<string, unknown> {
+  const contents = trace.messages
+    .filter((m) => m.role !== 'system')
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.content || '' }],
+    }));
+  if (contents.length === 0) {
+    contents.push({ role: 'user', parts: [{ text: 'Hello from Glassbox!' }] });
+  }
+  return {
+    ...(trace.systemPrompt
+      ? { systemInstruction: { parts: [{ text: trace.systemPrompt }] } }
+      : {}),
+    contents,
+    ...(trace.temperature !== null
+      ? { generationConfig: { temperature: trace.temperature } }
+      : {}),
+    ...(trace.tools.length > 0
+      ? {
+          tools: [
+            {
+              functionDeclarations: trace.tools.map((t) => ({
+                name: t.name,
+                ...(t.description ? { description: t.description } : {}),
+                ...(t.parameters !== undefined ? { parameters: t.parameters } : {}),
+              })),
+            },
+          ],
+        }
+      : {}),
+  };
+}
 
 export function generateTraceSnippet(
   trace: TraceRecord,
   lang: SnippetLang,
   proxyOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:4318',
 ): string {
-  const userMsgs = trace.messages.filter((m) => m.role === 'user' || m.role === 'assistant');
-  const firstUser =
-    userMsgs.findLast((m) => m.role === 'user')?.content || 'Hello from Glassbox!';
+  const openaiMessages = buildOpenAiMessages(trace);
+  const openaiTools = buildOpenAiTools(trace.tools);
+  const anthropicMessages = buildAnthropicMessages(trace.messages);
+  const anthropicTools = buildAnthropicTools(trace.tools);
 
   if (lang === 'curl') {
-    const endpoint = trace.endpoint.startsWith('/v1')
-      ? trace.endpoint
-      : '/v1/chat/completions';
-    const body =
-      trace.provider === 'anthropic'
-        ? {
-            model: trace.model,
-            max_tokens: 1024,
-            ...(trace.systemPrompt ? { system: trace.systemPrompt } : {}),
-            messages: [{ role: 'user', content: firstUser }],
-          }
-        : trace.provider === 'mcp'
-          ? trace.requestBody
-          : {
-              model: trace.model,
-              ...(trace.temperature !== null ? { temperature: trace.temperature } : {}),
-              messages: [
-                ...(trace.systemPrompt
-                  ? [{ role: 'system', content: trace.systemPrompt }]
-                  : []),
-                { role: 'user', content: firstUser },
-              ],
-            };
+    let endpoint = trace.endpoint || '/v1/chat/completions';
+    let authHeader = 'Authorization: Bearer $OPENAI_API_KEY';
+    const extraHeaders: string[] = [];
+    let body: unknown;
 
-    return `curl -X POST "${proxyOrigin}${endpoint}" \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer $LLM_API_KEY" \\
-  -H "x-glassbox-session: ${trace.sessionId}" \\
-  -H "x-glassbox-agent: ${trace.agentName}" \\
-  -d '${JSON.stringify(body, null, 2)}'`;
+    if (trace.provider === 'anthropic') {
+      endpoint = trace.endpoint.startsWith('/v1/messages') ? trace.endpoint : '/v1/messages';
+      authHeader = 'x-api-key: $ANTHROPIC_API_KEY';
+      extraHeaders.push('anthropic-version: 2023-06-01');
+      body = {
+        model: trace.model,
+        max_tokens: 1024,
+        ...(trace.temperature !== null ? { temperature: trace.temperature } : {}),
+        ...(trace.systemPrompt ? { system: trace.systemPrompt } : {}),
+        messages: anthropicMessages,
+        ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
+      };
+    } else if (trace.provider === 'gemini') {
+      endpoint = trace.endpoint.startsWith('/v1beta/')
+        ? trace.endpoint
+        : `/v1beta/models/${encodeURIComponent(trace.model)}:generateContent`;
+      authHeader = 'x-goog-api-key: $GEMINI_API_KEY';
+      body = buildGeminiBody(trace);
+    } else if (trace.provider === 'mcp') {
+      endpoint = trace.endpoint.startsWith('/mcp') && trace.endpoint !== '/mcp/stdio'
+        ? trace.endpoint
+        : '/mcp';
+      authHeader = '';
+      body = trace.requestBody ?? { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} };
+    } else if (trace.provider === 'ollama') {
+      endpoint = trace.endpoint.startsWith('/api/') || trace.endpoint.startsWith('/v1/')
+        ? trace.endpoint
+        : '/v1/chat/completions';
+      authHeader = '';
+      body = {
+        model: trace.model,
+        ...(trace.temperature !== null ? { temperature: trace.temperature } : {}),
+        messages: openaiMessages,
+        ...(openaiTools.length > 0 ? { tools: openaiTools } : {}),
+      };
+    } else {
+      endpoint = trace.endpoint.startsWith('/v1/') ? trace.endpoint : '/v1/chat/completions';
+      body = {
+        model: trace.model,
+        ...(trace.temperature !== null ? { temperature: trace.temperature } : {}),
+        messages: openaiMessages,
+        ...(openaiTools.length > 0 ? { tools: openaiTools } : {}),
+      };
+    }
+
+    const headerLines = [
+      '  -H "Content-Type: application/json"',
+      ...(authHeader ? [`  -H "${authHeader}"`] : []),
+      ...extraHeaders.map((h) => `  -H "${h}"`),
+      `  -H "x-glassbox-session: ${escapeDoubleQuotedShell(trace.sessionId)}"`,
+      `  -H "x-glassbox-agent: ${escapeDoubleQuotedShell(trace.agentName)}"`,
+    ];
+
+    const payloadJson = escapeSingleQuotedShell(JSON.stringify(body, null, 2));
+    return `curl -X POST "${escapeDoubleQuotedShell(proxyOrigin + endpoint)}" \\\n${headerLines.join(' \\\n')} \\\n  -d '${payloadJson}'`;
   }
 
   if (lang === 'openai_ts') {
+    const toolsBlock =
+      openaiTools.length > 0 ? `,\n  tools: ${JSON.stringify(openaiTools, null, 2).replace(/\n/g, '\n  ')}` : '';
     return `import OpenAI from 'openai';
 
 const client = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
-  baseURL: '${proxyOrigin}/v1',
+  baseURL: ${JSON.stringify(`${proxyOrigin}/v1`)},
   defaultHeaders: {
-    'x-glassbox-session': '${trace.sessionId}',
-    'x-glassbox-agent': '${trace.agentName}',
+    'x-glassbox-session': ${JSON.stringify(trace.sessionId)},
+    'x-glassbox-agent': ${JSON.stringify(trace.agentName)},
   },
 });
 
 const response = await client.chat.completions.create({
-  model: '${trace.model}',${trace.temperature !== null ? `\n  temperature: ${trace.temperature},` : ''}
-  messages: [${
-    trace.systemPrompt
-      ? `\n    { role: 'system', content: ${JSON.stringify(trace.systemPrompt)} },`
-      : ''
-  }
-    { role: 'user', content: ${JSON.stringify(firstUser)} },
-  ],
+  model: ${JSON.stringify(trace.model)},${trace.temperature !== null ? `\n  temperature: ${trace.temperature},` : ''}
+  messages: ${JSON.stringify(openaiMessages, null, 2).replace(/\n/g, '\n  ')}${toolsBlock}
 });
 
 console.log(response.choices[0]?.message?.content);`;
   }
 
   if (lang === 'python') {
+    const pyJson = (val: unknown) =>
+      JSON.stringify(val, null, 4)
+        .replace(/\btrue\b/g, 'True')
+        .replace(/\bfalse\b/g, 'False')
+        .replace(/\bnull\b/g, 'None');
+    const toolsBlock =
+      openaiTools.length > 0 ? `,\n    tools=${pyJson(openaiTools).replace(/\n/g, '\n    ')}` : '';
     return `import os
 from openai import OpenAI
 
 client = OpenAI(
     api_key=os.environ["OPENAI_API_KEY"],
-    base_url="${proxyOrigin}/v1",
+    base_url=${JSON.stringify(`${proxyOrigin}/v1`)},
     default_headers={
-        "x-glassbox-session": "${trace.sessionId}",
-        "x-glassbox-agent": "${trace.agentName}",
+        "x-glassbox-session": ${JSON.stringify(trace.sessionId)},
+        "x-glassbox-agent": ${JSON.stringify(trace.agentName)},
     },
 )
 
 res = client.chat.completions.create(
-    model="${trace.model}",${trace.temperature !== null ? `\n    temperature=${trace.temperature},` : ''}
-    messages=[${
-      trace.systemPrompt
-        ? `\n        {"role": "system", "content": ${JSON.stringify(trace.systemPrompt)}},`
-        : ''
-    }
-        {"role": "user", "content": ${JSON.stringify(firstUser)}},
-    ],
+    model=${JSON.stringify(trace.model)},${trace.temperature !== null ? `\n    temperature=${trace.temperature},` : ''}
+    messages=${pyJson(openaiMessages).replace(/\n/g, '\n    ')}${toolsBlock}
 )
 
 print(res.choices[0].message.content)`;
   }
 
+  const anthropicModel = trace.model.startsWith('claude') ? trace.model : 'claude-sonnet-4-5';
+  const toolsBlock =
+    anthropicTools.length > 0
+      ? `,\n  tools: ${JSON.stringify(anthropicTools, null, 2).replace(/\n/g, '\n  ')}`
+      : '';
   return `import Anthropic from '@anthropic-ai/sdk';
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
-  baseURL: '${proxyOrigin}',
+  baseURL: ${JSON.stringify(proxyOrigin)},
   defaultHeaders: {
-    'x-glassbox-session': '${trace.sessionId}',
-    'x-glassbox-agent': '${trace.agentName}',
+    'x-glassbox-session': ${JSON.stringify(trace.sessionId)},
+    'x-glassbox-agent': ${JSON.stringify(trace.agentName)},
   },
 });
 
 const msg = await anthropic.messages.create({
-  model: '${trace.model.startsWith('claude') ? trace.model : 'claude-3-7-sonnet'}',
-  max_tokens: 1024,${trace.systemPrompt ? `\n  system: ${JSON.stringify(trace.systemPrompt)},` : ''}
-  messages: [{ role: 'user', content: ${JSON.stringify(firstUser)} }],
+  model: ${JSON.stringify(anthropicModel)},
+  max_tokens: 1024,${trace.temperature !== null ? `\n  temperature: ${trace.temperature},` : ''}${trace.systemPrompt ? `\n  system: ${JSON.stringify(trace.systemPrompt)},` : ''}
+  messages: ${JSON.stringify(anthropicMessages, null, 2).replace(/\n/g, '\n  ')}${toolsBlock}
 });
 
 console.log(msg.content);`;

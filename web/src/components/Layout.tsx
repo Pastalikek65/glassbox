@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -14,10 +14,14 @@ import {
   FlaskConical,
   GitBranch,
   History,
+  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   RotateCcw,
   Route,
   Settings,
   ShieldAlert,
+  X,
 } from 'lucide-react';
 import type { GuardrailAlert, ProxyMode } from '../lib/types';
 
@@ -40,6 +44,7 @@ interface LayoutProps {
   proxyMode: ProxyMode;
   onModeChange: (mode: ProxyMode) => void;
   sseConnected: boolean;
+  serverVersion?: string;
   traceCount: number;
   sessionCount: number;
   warningCount: number;
@@ -67,6 +72,7 @@ export function Layout({
   proxyMode,
   onModeChange,
   sseConnected,
+  serverVersion = '1.0.0',
   traceCount,
   sessionCount,
   warningCount,
@@ -82,7 +88,42 @@ export function Layout({
 }: LayoutProps) {
   const [copied, setCopied] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const bellRef = useRef<HTMLDivElement | null>(null);
+
   const proxyUrl = `${window.location.origin}/v1`;
+  const isMac =
+    typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+
+  // Close Alerts Bell popover on outside click or Escape
+  useEffect(() => {
+    if (!bellOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (bellRef.current && !bellRef.current.contains(e.target as Node)) {
+        setBellOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setBellOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [bellOpen]);
+
+  // Close mobile nav on Escape
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileNavOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileNavOpen]);
 
   const handleCopy = () => {
     navigator.clipboard?.writeText(proxyUrl);
@@ -144,103 +185,223 @@ export function Layout({
     },
   ];
 
-  return (
-    <div className="h-screen overflow-hidden flex bg-[#07090e] text-slate-100">
-      {/* Sidebar */}
-      <aside className="w-60 shrink-0 h-full border-r border-slate-800/80 bg-[#0a0d14] flex flex-col">
-        <div className="h-14 px-4 flex items-center gap-2.5 border-b border-slate-800/80">
-          <div className="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shadow-[0_0_20px_rgba(34,211,238,0.12)]">
-            <svg viewBox="0 0 24 24" className="w-4.5 h-4.5 text-cyan-400" fill="none" stroke="currentColor" strokeWidth="2">
+  const handleNavClick = (tab: NavTab) => {
+    onTabChange(tab);
+    setMobileNavOpen(false);
+  };
+
+  const renderSidebarContent = (compact: boolean) => (
+    <>
+      <div className="h-14 px-3.5 flex items-center justify-between gap-2 border-b border-slate-800/80 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shadow-[0_0_20px_rgba(34,211,238,0.12)] shrink-0">
+            <svg
+              viewBox="0 0 24 24"
+              className="w-4.5 h-4.5 text-cyan-400"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              aria-hidden="true"
+            >
               <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" />
               <path d="M12 2V12M12 12L21 7M12 12L3 7M12 12V22" strokeOpacity="0.5" />
             </svg>
           </div>
-          <div>
-            <div className="font-semibold text-sm tracking-tight text-white flex items-center gap-1.5">
-              Glassbox
-              <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/25">
-                v1.0
-              </span>
+          {!compact && (
+            <div className="min-w-0">
+              <div className="font-semibold text-sm tracking-tight text-white flex items-center gap-1.5">
+                Glassbox
+                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/25">
+                  v{serverVersion.replace(/^v/, '')}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-400 truncate">AI Agent X-Ray Proxy</div>
             </div>
-            <div className="text-[11px] text-slate-400">AI Agent X-Ray Proxy</div>
-          </div>
+          )}
         </div>
 
-        <nav className="p-2.5 space-y-1 flex-1 overflow-y-auto">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                onClick={() => onTabChange(item.id)}
-                className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-cyan-500/12 text-cyan-200 border border-cyan-500/25 font-medium'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent'
-                }`}
-              >
-                <span className="flex items-center gap-2.5 truncate">
-                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-cyan-400' : 'text-slate-500'}`} />
-                  <span className="truncate">{item.label}</span>
-                </span>
-                {item.badge !== undefined && (
-                  <span
-                    className={`text-[10px] font-mono px-1.5 py-0.5 rounded-md ${
-                      item.badgeTone ?? 'bg-slate-800 text-slate-300'
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Footer quick status */}
-        <div className="p-3 border-t border-slate-800/80 space-y-2.5">
-          <div className="rounded-lg bg-slate-900/80 border border-slate-800 p-2.5 text-xs space-y-1.5">
-            <div className="flex items-center justify-between text-slate-400">
-              <span>Live Stream</span>
-              <span className="flex items-center gap-1.5">
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    sseConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'
-                  }`}
-                />
-                <span className={sseConnected ? 'text-emerald-300' : 'text-rose-300'}>
-                  {sseConnected ? 'Connected' : 'Reconnecting'}
-                </span>
-              </span>
-            </div>
-            <div className="text-[11px] text-slate-500 font-mono truncate">
-              OpenAI · Anthropic · OTLP · MCP
-            </div>
-          </div>
-
+        {/* Mobile close or Desktop collapse */}
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen(false)}
+          aria-label="Close navigation menu"
+          className="md:hidden p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+        >
+          <X className="w-4 h-4" />
+        </button>
+        {!compact && (
           <button
-            onClick={onOpenSettings}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 transition-colors cursor-pointer"
+            type="button"
+            onClick={() => setSidebarCollapsed(true)}
+            aria-label="Collapse sidebar"
+            title="Collapse sidebar"
+            className="hidden md:inline-flex p-1.5 rounded-lg text-slate-500 hover:text-slate-200 hover:bg-slate-800/70 cursor-pointer"
           >
-            <Settings className="w-3.5 h-3.5 text-slate-400" />
-            Settings, DB & Security
+            <PanelLeftClose className="w-4 h-4" />
           </button>
-        </div>
+        )}
+      </div>
+
+      <nav aria-label="Primary navigation" className="p-2 space-y-1 flex-1 overflow-y-auto">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => handleNavClick(item.id)}
+              title={compact ? item.label : undefined}
+              aria-current={active ? 'page' : undefined}
+              aria-label={compact ? item.label : undefined}
+              className={`w-full flex items-center ${
+                compact ? 'justify-center px-2' : 'justify-between px-3'
+              } py-2 rounded-lg text-sm transition-colors cursor-pointer relative ${
+                active
+                  ? 'bg-cyan-500/12 text-cyan-200 border border-cyan-500/25 font-medium'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent'
+              }`}
+            >
+              <span className="flex items-center gap-2.5 truncate">
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-cyan-400' : 'text-slate-500'}`} />
+                {!compact && <span className="truncate">{item.label}</span>}
+              </span>
+              {!compact && item.badge !== undefined && (
+                <span
+                  className={`text-[10px] font-mono px-1.5 py-0.5 rounded-md ${
+                    item.badgeTone ?? 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {item.badge}
+                </span>
+              )}
+              {compact && item.badge !== undefined && item.id === 'breakpoints' && (
+                <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-rose-400 animate-pulse" />
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Footer quick status */}
+      <div className="p-2.5 border-t border-slate-800/80 space-y-2 shrink-0">
+        {compact ? (
+          <div className="flex flex-col items-center gap-2">
+            <span
+              title={sseConnected ? 'Live Stream: Connected' : 'Live Stream: Reconnecting'}
+              className={`w-2.5 h-2.5 rounded-full ${
+                sseConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'
+              }`}
+            />
+            <button
+              type="button"
+              onClick={() => setSidebarCollapsed(false)}
+              aria-label="Expand sidebar"
+              title="Expand sidebar"
+              className="p-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 cursor-pointer"
+            >
+              <PanelLeftOpen className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label="Open Settings, DB and Security"
+              title="Settings, DB & Security"
+              className="p-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 cursor-pointer"
+            >
+              <Settings className="w-4 h-4 text-slate-400" />
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="rounded-lg bg-slate-900/80 border border-slate-800 p-2.5 text-xs space-y-1.5">
+              <div className="flex items-center justify-between text-slate-400">
+                <span>Live Stream</span>
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      sseConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'
+                    }`}
+                  />
+                  <span className={sseConnected ? 'text-emerald-300' : 'text-rose-300'}>
+                    {sseConnected ? 'Connected' : 'Reconnecting'}
+                  </span>
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-500 font-mono truncate">
+                OpenAI · Anthropic · OTLP · MCP
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setMobileNavOpen(false);
+                onOpenSettings();
+              }}
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 transition-colors cursor-pointer"
+            >
+              <Settings className="w-3.5 h-3.5 text-slate-400" />
+              Settings, DB & Security
+            </button>
+          </>
+        )}
+      </div>
+    </>
+  );
+
+  return (
+    <div className="h-screen overflow-hidden flex bg-[#07090e] text-slate-100">
+      {/* Desktop Sidebar */}
+      <aside
+        className={`hidden md:flex shrink-0 h-full border-r border-slate-800/80 bg-[#0a0d14] flex-col transition-all ${
+          sidebarCollapsed ? 'w-16' : 'w-60'
+        }`}
+      >
+        {renderSidebarContent(sidebarCollapsed)}
       </aside>
+
+      {/* Mobile Drawer Sidebar */}
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-50 md:hidden flex bg-black/70 backdrop-blur-xs"
+          onClick={() => setMobileNavOpen(false)}
+        >
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label="Navigation menu"
+            onClick={(e) => e.stopPropagation()}
+            className="w-64 max-w-[80vw] h-full border-r border-slate-800 bg-[#0a0d14] flex flex-col shadow-2xl"
+          >
+            {renderSidebarContent(false)}
+          </aside>
+        </div>
+      )}
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Top Header */}
-        <header className="h-14 px-5 border-b border-slate-800/80 bg-[#0a0d14]/85 backdrop-blur flex items-center justify-between gap-3 shrink-0 relative z-20">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <header className="h-14 px-3 sm:px-5 border-b border-slate-800/80 bg-[#0a0d14]/85 backdrop-blur flex items-center justify-between gap-2.5 shrink-0 relative z-20">
+          <div className="flex items-center gap-2 min-w-0">
             <button
-              onClick={handleCopy}
-              title="Copy OpenAI-compatible proxy base URL"
-              className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800 hover:border-cyan-500/40 text-xs font-mono text-slate-300 transition-colors cursor-pointer"
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation menu"
+              className="md:hidden p-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white cursor-pointer shrink-0"
             >
-              <span className="text-slate-500">PROXY</span>
-              <span className="text-cyan-300 truncate max-w-[210px]">{proxyUrl}</span>
+              <Menu className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopy}
+              aria-label="Copy OpenAI-compatible proxy base URL"
+              title="Copy OpenAI-compatible proxy base URL"
+              className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800 hover:border-cyan-500/40 text-xs font-mono text-slate-300 transition-colors cursor-pointer min-w-0"
+            >
+              <span className="text-slate-500 hidden sm:inline">PROXY</span>
+              <span className="text-cyan-300 truncate max-w-[140px] sm:max-w-[210px]">{proxyUrl}</span>
               {copied ? (
                 <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               ) : (
@@ -249,25 +410,28 @@ export function Layout({
             </button>
 
             <button
+              type="button"
               onClick={onOpenCommandPalette}
-              className="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-md bg-slate-900/90 border border-slate-800 hover:border-slate-700 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+              aria-label="Open Command Palette"
+              className="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-md bg-slate-900/90 border border-slate-800 hover:border-slate-700 text-xs text-slate-400 hover:text-slate-200 cursor-pointer shrink-0"
             >
               <Command className="w-3.5 h-3.5 text-slate-500" />
               <span>Command</span>
               <kbd className="text-[10px] font-mono px-1 py-0.2 rounded bg-slate-800 text-slate-300">
-                Ctrl+K
+                {isMac ? '⌘K' : 'Ctrl+K'}
               </kbd>
             </button>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 shrink-0">
             {/* Quick Mode Switcher */}
-            <div className="hidden md:flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5">
+            <div className="hidden lg:flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5">
               {MODE_OPTIONS.map((m) => {
                 const active = proxyMode === m.id;
                 return (
                   <button
                     key={m.id}
+                    type="button"
                     onClick={() => onModeChange(m.id)}
                     className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
                       active
@@ -282,9 +446,13 @@ export function Layout({
             </div>
 
             {/* Alerts Bell */}
-            <div className="relative">
+            <div className="relative" ref={bellRef}>
               <button
-                onClick={() => setBellOpen(!bellOpen)}
+                type="button"
+                onClick={() => setBellOpen((o) => !o)}
+                aria-label={`Guardrail Alerts (${unreadAlertsCount} unread)`}
+                aria-expanded={bellOpen}
+                aria-haspopup="menu"
                 title="Guardrail Alerts"
                 className="relative p-2 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-300 cursor-pointer"
               >
@@ -297,10 +465,15 @@ export function Layout({
               </button>
 
               {bellOpen && (
-                <div className="absolute right-0 mt-2 w-80 rounded-xl border border-slate-800 bg-[#0b1019] shadow-2xl p-3 space-y-2 z-50">
+                <div
+                  role="menu"
+                  aria-label="Recent guardrail alerts"
+                  className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-800 bg-[#0b1019] shadow-2xl p-3 space-y-2 z-50"
+                >
                   <div className="flex items-center justify-between text-xs font-semibold text-white">
                     <span>Guardrail Alerts ({unreadAlertsCount} unread)</span>
                     <button
+                      type="button"
                       onClick={() => {
                         setBellOpen(false);
                         onTabChange('guardrails');
@@ -319,6 +492,7 @@ export function Layout({
                       {recentAlerts.slice(0, 5).map((a) => (
                         <button
                           key={a.id}
+                          type="button"
                           onClick={() => {
                             setBellOpen(false);
                             onTabChange('guardrails');
@@ -338,17 +512,18 @@ export function Layout({
             </div>
 
             <button
+              type="button"
               onClick={onSeedDemo}
               disabled={seeding}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/30 transition-colors disabled:opacity-50 cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/30 transition-colors disabled:opacity-50 cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              {seeding ? 'Seeding...' : 'Seed Demo'}
+              <span className="hidden sm:inline">{seeding ? 'Seeding...' : 'Seed Demo'}</span>
             </button>
           </div>
         </header>
 
-        <main className="flex-1 overflow-auto p-5">{children}</main>
+        <main className="flex-1 overflow-auto p-3 sm:p-5">{children}</main>
       </div>
     </div>
   );

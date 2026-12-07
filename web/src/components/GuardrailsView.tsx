@@ -14,6 +14,7 @@ import type { GlassboxSettings, GuardrailAlert, GuardrailConfig } from '../lib/t
 
 interface GuardrailsViewProps {
   settings: GlassboxSettings;
+  alerts: GuardrailAlert[];
   onUpdateSettings: (patch: Partial<GlassboxSettings>) => Promise<void>;
   onInspectSession: (sessionId: string) => void;
   onAlertsChanged: () => void;
@@ -22,31 +23,61 @@ interface GuardrailsViewProps {
 
 export function GuardrailsView({
   settings,
+  alerts,
   onUpdateSettings,
   onInspectSession,
   onAlertsChanged,
   onNotify,
 }: GuardrailsViewProps) {
   const [cfg, setCfg] = useState<GuardrailConfig>(settings.guardrails);
-  const [alerts, setAlerts] = useState<GuardrailAlert[]>([]);
+  const [sessionCapDraft, setSessionCapDraft] = useState(String(settings.guardrails.maxSessionCostUsd));
+  const [dailyCapDraft, setDailyCapDraft] = useState(String(settings.guardrails.maxDailyCostUsd));
+  const [toolLoopDraft, setToolLoopDraft] = useState(String(settings.guardrails.maxRepeatedToolCalls));
   const [testingWebhook, setTestingWebhook] = useState(false);
 
   useEffect(() => {
     setCfg(settings.guardrails);
+    setSessionCapDraft(String(settings.guardrails.maxSessionCostUsd));
+    setDailyCapDraft(String(settings.guardrails.maxDailyCostUsd));
+    setToolLoopDraft(String(settings.guardrails.maxRepeatedToolCalls));
   }, [settings.guardrails]);
 
-  const loadAlerts = async () => {
-    const res = await api.getAlerts();
-    setAlerts(res.alerts);
+  const saveCfg = async (next: GuardrailConfig, showToast = false) => {
+    setCfg(next);
+    try {
+      await onUpdateSettings({ guardrails: next });
+      if (showToast) {
+        onNotify('success', 'Guardrail policy saved');
+      }
+    } catch {
+      // handled by App toast
+    }
   };
 
-  useEffect(() => {
-    loadAlerts();
-  }, []);
+  const buildMergedConfig = (): GuardrailConfig => {
+    const maxSessionCostUsd = Number.isFinite(Number(sessionCapDraft))
+      ? Math.max(0, Number(sessionCapDraft))
+      : cfg.maxSessionCostUsd;
+    const maxDailyCostUsd = Number.isFinite(Number(dailyCapDraft))
+      ? Math.max(0, Number(dailyCapDraft))
+      : cfg.maxDailyCostUsd;
+    const maxRepeatedToolCalls = Number.isFinite(Number(toolLoopDraft))
+      ? Math.max(1, Math.min(20, Math.round(Number(toolLoopDraft))))
+      : cfg.maxRepeatedToolCalls;
+    return {
+      ...cfg,
+      maxSessionCostUsd,
+      maxDailyCostUsd,
+      maxRepeatedToolCalls,
+    };
+  };
 
-  const saveCfg = async (next: GuardrailConfig) => {
-    setCfg(next);
-    await onUpdateSettings({ guardrails: next });
+  const commitPolicy = async (showToast = false) => {
+    const next = buildMergedConfig();
+    setSessionCapDraft(String(next.maxSessionCostUsd));
+    setDailyCapDraft(String(next.maxDailyCostUsd));
+    setToolLoopDraft(String(next.maxRepeatedToolCalls));
+    await saveCfg(next, showToast);
   };
 
   const handleTestWebhook = async () => {
@@ -62,6 +93,36 @@ export function GuardrailsView({
       onNotify('error', 'Webhook delivery failed', (err as Error).message);
     } finally {
       setTestingWebhook(false);
+    }
+  };
+
+  const handleAckAll = async () => {
+    try {
+      await api.acknowledgeAllAlerts();
+      onAlertsChanged();
+      onNotify('info', 'All guardrail alerts acknowledged');
+    } catch (err) {
+      onNotify('error', 'Failed to acknowledge alerts', (err as Error).message);
+    }
+  };
+
+  const handleClearAlerts = async () => {
+    if (!window.confirm('Clear all guardrail alerts?')) return;
+    try {
+      await api.clearAlerts();
+      onAlertsChanged();
+      onNotify('info', 'Guardrail alerts cleared');
+    } catch (err) {
+      onNotify('error', 'Failed to clear alerts', (err as Error).message);
+    }
+  };
+
+  const handleAckOne = async (id: string) => {
+    try {
+      await api.acknowledgeAlert(id);
+      onAlertsChanged();
+    } catch (err) {
+      onNotify('error', 'Failed to acknowledge alert', (err as Error).message);
     }
   };
 
@@ -84,7 +145,7 @@ export function GuardrailsView({
             <input
               type="checkbox"
               checked={cfg.enabled}
-              onChange={(e) => saveCfg({ ...cfg, enabled: e.target.checked })}
+              onChange={(e) => void saveCfg({ ...buildMergedConfig(), enabled: e.target.checked })}
               className="accent-cyan-400"
             />
             Guardrails Active
@@ -98,10 +159,9 @@ export function GuardrailsView({
               type="number"
               min={0}
               step={0.05}
-              value={cfg.maxSessionCostUsd}
-              onChange={(e) =>
-                saveCfg({ ...cfg, maxSessionCostUsd: Number(e.target.value) })
-              }
+              value={sessionCapDraft}
+              onChange={(e) => setSessionCapDraft(e.target.value)}
+              onBlur={() => void commitPolicy(false)}
               className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-100"
             />
           </div>
@@ -111,10 +171,9 @@ export function GuardrailsView({
               type="number"
               min={0}
               step={0.5}
-              value={cfg.maxDailyCostUsd}
-              onChange={(e) =>
-                saveCfg({ ...cfg, maxDailyCostUsd: Number(e.target.value) })
-              }
+              value={dailyCapDraft}
+              onChange={(e) => setDailyCapDraft(e.target.value)}
+              onBlur={() => void commitPolicy(false)}
               className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-100"
             />
           </div>
@@ -123,11 +182,10 @@ export function GuardrailsView({
             <input
               type="number"
               min={1}
-              max={10}
-              value={cfg.maxRepeatedToolCalls}
-              onChange={(e) =>
-                saveCfg({ ...cfg, maxRepeatedToolCalls: Number(e.target.value) })
-              }
+              max={20}
+              value={toolLoopDraft}
+              onChange={(e) => setToolLoopDraft(e.target.value)}
+              onBlur={() => void commitPolicy(false)}
               className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-100"
             />
           </div>
@@ -136,7 +194,9 @@ export function GuardrailsView({
               <input
                 type="checkbox"
                 checked={cfg.alertOnPiiLeak}
-                onChange={(e) => saveCfg({ ...cfg, alertOnPiiLeak: e.target.checked })}
+                onChange={(e) =>
+                  void saveCfg({ ...buildMergedConfig(), alertOnPiiLeak: e.target.checked })
+                }
                 className="accent-cyan-400"
               />
               Alert on PII / Secret Leak
@@ -146,7 +206,10 @@ export function GuardrailsView({
                 type="checkbox"
                 checked={cfg.blockOnBudgetExceeded}
                 onChange={(e) =>
-                  saveCfg({ ...cfg, blockOnBudgetExceeded: e.target.checked })
+                  void saveCfg({
+                    ...buildMergedConfig(),
+                    blockOnBudgetExceeded: e.target.checked,
+                  })
                 }
                 className="accent-amber-400"
               />
@@ -160,17 +223,18 @@ export function GuardrailsView({
           <input
             value={cfg.webhookUrl}
             onChange={(e) => setCfg({ ...cfg, webhookUrl: e.target.value })}
-            onBlur={() => saveCfg(cfg)}
             placeholder="Optional Webhook URL (Slack / Discord / PagerDuty JSON endpoint)"
             className="flex-1 min-w-[260px] px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
           />
           <button
-            onClick={() => saveCfg(cfg)}
+            type="button"
+            onClick={() => void commitPolicy(true)}
             className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
           >
             Save Policy
           </button>
           <button
+            type="button"
             onClick={handleTestWebhook}
             disabled={!cfg.webhookUrl.trim() || testingWebhook}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/30 disabled:opacity-40 cursor-pointer"
@@ -181,7 +245,7 @@ export function GuardrailsView({
         </div>
       </div>
 
-      {/* Alerts Feed */}
+      {/* Live Alerts Feed (fed directly from App SSE state) */}
       <div className="rounded-xl border border-slate-800 bg-[#0c1018] overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
           <div className="text-sm font-semibold text-white flex items-center gap-2">
@@ -191,11 +255,8 @@ export function GuardrailsView({
           <div className="flex items-center gap-2">
             {alerts.some((a) => !a.acknowledged) && (
               <button
-                onClick={async () => {
-                  await api.acknowledgeAllAlerts();
-                  await loadAlerts();
-                  onAlertsChanged();
-                }}
+                type="button"
+                onClick={handleAckAll}
                 className="flex items-center gap-1 px-2.5 py-1 rounded text-xs text-cyan-200 hover:bg-cyan-500/10 border border-slate-800 cursor-pointer"
               >
                 <CheckCheck className="w-3.5 h-3.5" />
@@ -204,11 +265,8 @@ export function GuardrailsView({
             )}
             {alerts.length > 0 && (
               <button
-                onClick={async () => {
-                  await api.clearAlerts();
-                  await loadAlerts();
-                  onAlertsChanged();
-                }}
+                type="button"
+                onClick={handleClearAlerts}
                 className="flex items-center gap-1 px-2.5 py-1 rounded text-xs text-rose-300 hover:bg-rose-500/10 border border-slate-800 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -253,6 +311,7 @@ export function GuardrailsView({
                 <div className="flex items-center gap-2 shrink-0">
                   {a.sessionId && (
                     <button
+                      type="button"
                       onClick={() => onInspectSession(a.sessionId!)}
                       className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-cyan-300 cursor-pointer"
                     >
@@ -262,11 +321,8 @@ export function GuardrailsView({
                   )}
                   {!a.acknowledged && (
                     <button
-                      onClick={async () => {
-                        await api.acknowledgeAlert(a.id);
-                        await loadAlerts();
-                        onAlertsChanged();
-                      }}
+                      type="button"
+                      onClick={() => void handleAckOne(a.id)}
                       className="px-2.5 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 cursor-pointer"
                     >
                       Acknowledge

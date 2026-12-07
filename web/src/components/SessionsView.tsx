@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Clock,
+  Eye,
   Flame,
   GitBranch,
   History,
@@ -10,13 +11,16 @@ import {
   Wrench,
 } from 'lucide-react';
 import { api, formatDuration, formatRelativeTime, formatTokens, formatUsd } from '../lib/api';
-import type { SessionSpan, SessionSummary, SessionWaterfall } from '../lib/types';
+import type { SessionSpan, SessionSummary, SessionWaterfall, TraceRecord } from '../lib/types';
 import { ProviderBadge, StatusBadge } from './Badges';
+import { TraceInspectorDrawer } from './traces/TraceInspectorDrawer';
 
 interface SessionsViewProps {
   sessions: SessionSummary[];
   initialSessionId: string | null;
   onOpenReplay: (traceId: string) => void;
+  onDataChanged?: () => void;
+  onNotify?: (tone: 'info' | 'success' | 'warn' | 'error', title: string, detail?: string) => void;
 }
 
 interface DagNode {
@@ -45,13 +49,13 @@ function buildExecutionDag(spans: SessionSpan[]): {
     return i > 0 ? i - 1 : null;
   });
 
-  // Compute depth per node
+  // Compute depth per node without arbitrary cap (cycle-safe via seen set)
   const depths = new Array<number>(spans.length).fill(0);
   for (let i = 0; i < spans.length; i++) {
     let d = 0;
     let cur: number | null = parentIndices[i] ?? null;
     const seen = new Set<number>([i]);
-    while (cur !== null && !seen.has(cur) && d < 20) {
+    while (cur !== null && !seen.has(cur)) {
       seen.add(cur);
       d++;
       cur = parentIndices[cur] ?? null;
@@ -59,7 +63,7 @@ function buildExecutionDag(spans: SessionSpan[]): {
     depths[i] = d;
   }
 
-  // Group nodes by depth column (left-to-right flow) or vertical rows
+  // Group nodes by depth column (left-to-right flow)
   const byCol = new Map<number, number[]>();
   depths.forEach((d, idx) => {
     const arr = byCol.get(d) ?? [];
@@ -101,14 +105,22 @@ export function SessionsView({
   sessions,
   initialSessionId,
   onOpenReplay,
+  onDataChanged,
+  onNotify,
 }: SessionsViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(
     initialSessionId ?? sessions[0]?.sessionId ?? null,
   );
   const [waterfall, setWaterfall] = useState<SessionWaterfall | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'waterfall' | 'dag'>('waterfall');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+
+  // In-context Trace Inspector Drawer state
+  const [inspectTraceId, setInspectTraceId] = useState<string | null>(null);
+  const [inspectDetail, setInspectDetail] = useState<TraceRecord | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
 
   useEffect(() => {
     if (initialSessionId) setSelectedId(initialSessionId);
@@ -120,23 +132,39 @@ export function SessionsView({
     }
   }, [sessions, selectedId]);
 
+  // Track live session mutation signature so active waterfall auto-refreshes on SSE updates
+  const activeSessionSummary = sessions.find((s) => s.sessionId === selectedId);
+  const sessionRefreshKey = activeSessionSummary
+    ? `${activeSessionSummary.traceCount}:${activeSessionSummary.lastActivityAt}:${activeSessionSummary.totalCostUsd}`
+    : '';
+
   useEffect(() => {
     if (!selectedId) {
       setWaterfall(null);
+      setLoadError(null);
       return;
     }
     let cancelled = false;
-    setLoading(true);
+    // Only show loading placeholder on session change, not live incremental refreshes
+    setLoading((prev) => prev || waterfall?.session.sessionId !== selectedId);
+    setLoadError(null);
     api
       .getSessionWaterfall(selectedId)
       .then((res) => {
         if (!cancelled) {
           setWaterfall(res);
-          setSelectedNodeId(res.spans[0]?.traceId ?? null);
+          setSelectedNodeId((prev) =>
+            prev && res.spans.some((s) => s.traceId === prev)
+              ? prev
+              : res.spans[0]?.traceId ?? null,
+          );
         }
       })
-      .catch(() => {
-        if (!cancelled) setWaterfall(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setWaterfall(null);
+          setLoadError((err as Error).message || 'Failed to load session waterfall');
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -144,7 +172,34 @@ export function SessionsView({
     return () => {
       cancelled = true;
     };
-  }, [selectedId]);
+  }, [selectedId, sessionRefreshKey]);
+
+  // Fetch trace details when inspecting a span from Waterfall/DAG
+  useEffect(() => {
+    if (!inspectTraceId) {
+      setInspectDetail(null);
+      return;
+    }
+    let cancelled = false;
+    setInspectLoading(true);
+    api
+      .getTrace(inspectTraceId)
+      .then((t) => {
+        if (!cancelled) setInspectDetail(t);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setInspectDetail(null);
+          onNotify?.('error', 'Failed to load span trace', (err as Error).message);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setInspectLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectTraceId, onNotify]);
 
   const dag = useMemo(
     () => (waterfall ? buildExecutionDag(waterfall.spans) : null),
@@ -180,6 +235,7 @@ export function SessionsView({
             return (
               <button
                 key={s.sessionId}
+                type="button"
                 onClick={() => setSelectedId(s.sessionId)}
                 className={`w-full text-left rounded-xl border p-3.5 transition-colors cursor-pointer ${
                   active
@@ -235,7 +291,14 @@ export function SessionsView({
 
       {/* Right Waterfall / Execution Graph Detail */}
       <div className="lg:col-span-8 space-y-4">
-        {loading || !waterfall ? (
+        {loadError ? (
+          <div className="rounded-xl border border-rose-500/35 bg-rose-950/15 p-8 text-center space-y-2">
+            <div className="text-sm font-medium text-rose-200">
+              Failed to load session waterfall
+            </div>
+            <div className="text-xs font-mono text-rose-300/80">{loadError}</div>
+          </div>
+        ) : loading || !waterfall ? (
           <div className="rounded-xl border border-slate-800 bg-[#0c1018] p-12 text-center text-sm text-slate-400">
             {loading ? 'Loading session waterfall...' : 'Select a session to inspect spans'}
           </div>
@@ -301,7 +364,14 @@ export function SessionsView({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span>
-                          <span className="text-cyan-300">{b.traceId}</span> · {b.analysis.reason}
+                          <button
+                            type="button"
+                            onClick={() => setInspectTraceId(b.traceId)}
+                            className="text-cyan-300 hover:underline cursor-pointer"
+                          >
+                            {b.traceId}
+                          </button>{' '}
+                          · {b.analysis.reason}
                         </span>
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/25">
                           {b.analysis.suspectedPattern} · line {b.analysis.divergeLine}
@@ -328,6 +398,7 @@ export function SessionsView({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg p-0.5">
                   <button
+                    type="button"
                     onClick={() => setViewMode('waterfall')}
                     className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium cursor-pointer ${
                       viewMode === 'waterfall'
@@ -339,6 +410,7 @@ export function SessionsView({
                     Gantt Waterfall
                   </button>
                   <button
+                    type="button"
                     onClick={() => setViewMode('dag')}
                     className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium cursor-pointer ${
                       viewMode === 'dag'
@@ -412,13 +484,26 @@ export function SessionsView({
                             : s.warnings.length > 0
                               ? '#f59e0b'
                               : '#334155';
+                        const displayModel =
+                          s.model.length > 22 ? `${s.model.slice(0, 21)}…` : s.model;
                         return (
                           <g
                             key={s.traceId}
+                            role="button"
+                            tabIndex={0}
+                            aria-label={`Span ${node.index + 1}: ${s.model} (${s.traceId})`}
                             transform={`translate(${node.x}, ${node.y})`}
                             onClick={() => setSelectedNodeId(s.traceId)}
-                            className="cursor-pointer"
+                            onDoubleClick={() => setInspectTraceId(s.traceId)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setSelectedNodeId(s.traceId);
+                              }
+                            }}
+                            className="cursor-pointer focus:outline-none"
                           >
+                            <title>{`${s.model} · ${s.traceId} · ${formatDuration(s.durationMs)} · ${formatUsd(s.costUsd)}`}</title>
                             <rect
                               width={196}
                               height={76}
@@ -454,7 +539,7 @@ export function SessionsView({
                               fontWeight="600"
                               fontFamily="monospace"
                             >
-                              {s.model.slice(0, 22)}
+                              {displayModel}
                             </text>
                             <text
                               x={12}
@@ -486,13 +571,24 @@ export function SessionsView({
                             httpStatus={selectedDagSpan.httpStatus}
                           />
                         </div>
-                        <button
-                          onClick={() => onOpenReplay(selectedDagSpan.traceId)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/30 cursor-pointer"
-                        >
-                          <History className="w-3 h-3" />
-                          Replay Turn
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setInspectTraceId(selectedDagSpan.traceId)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 cursor-pointer"
+                          >
+                            <Eye className="w-3 h-3 text-cyan-400" />
+                            Inspect Trace
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenReplay(selectedDagSpan.traceId)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/30 cursor-pointer"
+                          >
+                            <History className="w-3 h-3" />
+                            Replay Turn
+                          </button>
+                        </div>
                       </div>
                       <div className="text-[11px] text-slate-300">
                         <strong className="text-slate-500">Input:</strong>{' '}
@@ -525,12 +621,18 @@ export function SessionsView({
                         key={span.traceId}
                         className="rounded-lg border border-slate-800/80 bg-slate-950/60 p-3 space-y-2"
                       >
-                        <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                           <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                             <span className="w-5 h-5 shrink-0 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center font-mono text-[10px]">
                               {idx + 1}
                             </span>
-                            <span className="font-mono text-cyan-300 shrink-0">{span.traceId}</span>
+                            <button
+                              type="button"
+                              onClick={() => setInspectTraceId(span.traceId)}
+                              className="font-mono text-cyan-300 hover:underline shrink-0 cursor-pointer"
+                            >
+                              {span.traceId}
+                            </button>
                             <span className="font-mono text-slate-300 truncate max-w-[165px]">
                               {span.model}
                             </span>
@@ -542,7 +644,7 @@ export function SessionsView({
                               </span>
                             )}
                           </div>
-                          <div className="flex items-center gap-2.5 font-mono text-[11px] shrink-0 whitespace-nowrap">
+                          <div className="flex items-center gap-2 font-mono text-[11px] shrink-0 whitespace-nowrap">
                             <span className="text-slate-400">
                               {formatTokens(span.inputTokens)}/{formatTokens(span.outputTokens)}
                             </span>
@@ -551,6 +653,15 @@ export function SessionsView({
                               cum {formatUsd(span.cumulativeCostUsd)}
                             </span>
                             <button
+                              type="button"
+                              onClick={() => setInspectTraceId(span.traceId)}
+                              className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                            >
+                              <Eye className="w-3 h-3 text-cyan-400" />
+                              Inspect
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => onOpenReplay(span.traceId)}
                               className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-cyan-500/20 text-cyan-300 cursor-pointer"
                             >
@@ -602,40 +713,66 @@ export function SessionsView({
                 <Layers className="w-3.5 h-3.5 text-purple-400" />
                 Context Window Growth Across Turns
               </div>
-              <div className="flex items-end gap-2 h-28 pt-2">
-                {(() => {
-                  const maxTok = Math.max(
-                    1,
-                    ...waterfall.spans.map((s) => s.inputTokens),
-                  );
-                  return waterfall.spans.map((s, idx) => {
-                    const hPct = Math.max(8, (s.inputTokens / maxTok) * 100);
-                    return (
-                      <div
-                        key={s.traceId}
-                        className="flex-1 flex flex-col items-center gap-1 h-full justify-end"
-                      >
-                        <div className="text-[10px] font-mono text-slate-400">
-                          {formatTokens(s.inputTokens)}
-                        </div>
-                        <div
-                          style={{ height: `${hPct}%` }}
-                          className={`w-full max-w-[44px] rounded-t ${
-                            s.warnings.length > 0 ? 'bg-amber-500/75' : 'bg-cyan-500/70'
-                          }`}
-                        />
-                        <div className="text-[10px] font-mono text-slate-500">
-                          T{idx + 1}
-                        </div>
-                      </div>
+              <div className="overflow-x-auto">
+                <div
+                  className="flex items-end gap-2 h-28 pt-2"
+                  style={{ minWidth: waterfall.spans.length > 12 ? `${waterfall.spans.length * 42}px` : undefined }}
+                >
+                  {(() => {
+                    const maxTok = Math.max(
+                      1,
+                      ...waterfall.spans.map((s) => s.inputTokens),
                     );
-                  });
-                })()}
+                    return waterfall.spans.map((s, idx) => {
+                      const hPct = Math.max(8, (s.inputTokens / maxTok) * 100);
+                      return (
+                        <button
+                          key={s.traceId}
+                          type="button"
+                          onClick={() => setInspectTraceId(s.traceId)}
+                          title={`Turn ${idx + 1}: ${s.inputTokens.toLocaleString()} input tokens (${s.traceId})`}
+                          className="flex-1 min-w-[32px] flex flex-col items-center gap-1 h-full justify-end cursor-pointer group"
+                        >
+                          <div className="text-[10px] font-mono text-slate-400 group-hover:text-white">
+                            {formatTokens(s.inputTokens)}
+                          </div>
+                          <div
+                            style={{ height: `${hPct}%` }}
+                            className={`w-full max-w-[44px] rounded-t transition-opacity group-hover:opacity-100 ${
+                              s.warnings.length > 0 ? 'bg-amber-500/75' : 'bg-cyan-500/70'
+                            }`}
+                          />
+                          <div className="text-[10px] font-mono text-slate-500">
+                            T{idx + 1}
+                          </div>
+                        </button>
+                      );
+                    });
+                  })()}
+                </div>
               </div>
             </div>
           </>
         )}
       </div>
+
+      {/* In-Context Trace Inspector Drawer */}
+      <TraceInspectorDrawer
+        trace={inspectDetail}
+        loading={inspectLoading}
+        onClose={() => setInspectTraceId(null)}
+        onUpdated={(updated) => {
+          setInspectDetail(updated);
+          onDataChanged?.();
+        }}
+        onDeleted={() => {
+          setInspectTraceId(null);
+          onDataChanged?.();
+        }}
+        onOpenReplay={onOpenReplay}
+        onOpenSession={(sid) => setSelectedId(sid)}
+        onNotify={(tone, title, detail) => onNotify?.(tone, title, detail)}
+      />
     </div>
   );
 }

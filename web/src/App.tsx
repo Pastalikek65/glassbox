@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { KeyRound, Lock } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, KeyRound, Lock, RefreshCw } from 'lucide-react';
 import { AnalyticsView } from './components/AnalyticsView';
 import { BreakpointInterceptModal } from './components/BreakpointInterceptModal';
 import { BreakpointsView } from './components/BreakpointsView';
@@ -39,18 +39,28 @@ import type {
   TraceSummary,
 } from './lib/types';
 
+type TrackedLiveStream = LiveStreamingTrace & { _lastSeenMs: number };
+
+const LIVE_STREAM_TTL_MS = 60_000;
+const SEARCH_DEBOUNCE_MS = 250;
+const SSE_REFRESH_COALESCE_MS = 400;
+
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('traces');
   const [traces, setTraces] = useState<TraceSummary[]>([]);
+  const [recentTraces, setRecentTraces] = useState<TraceSummary[]>([]);
   const [totalTraces, setTotalTraces] = useState(0);
   const [loadingTraces, setLoadingTraces] = useState(true);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
   const [settings, setSettings] = useState<GlassboxSettings | null>(null);
+  const [metaLoading, setMetaLoading] = useState(true);
+  const [metaError, setMetaError] = useState<string | null>(null);
+  const [serverVersion, setServerVersion] = useState<string>('1.0.0');
   const [alerts, setAlerts] = useState<GuardrailAlert[]>([]);
   const [unreadAlertsCount, setUnreadAlertsCount] = useState(0);
   const [pendingBreakpoints, setPendingBreakpoints] = useState<PendingBreakpoint[]>([]);
-  const [liveStreams, setLiveStreams] = useState<LiveStreamingTrace[]>([]);
+  const [liveStreams, setLiveStreams] = useState<TrackedLiveStream[]>([]);
   const [fts5Enabled, setFts5Enabled] = useState(false);
 
   const [sseConnected, setSseConnected] = useState(false);
@@ -63,10 +73,12 @@ export function App() {
   const [authLocked, setAuthLocked] = useState(false);
   const [authDraft, setAuthDraft] = useState(getStoredAuthToken());
   const [authError, setAuthError] = useState<string | null>(null);
+  const [unlockingAuth, setUnlockingAuth] = useState(false);
   const [authVersion, setAuthVersion] = useState(0);
 
   // Filters, Pagination & Sorting
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [providerFilter, setProviderFilter] = useState<Provider | 'all'>('all');
   const [statusFilter, setStatusFilter] = useState<TraceStatus | 'all'>('all');
   const [warningsOnly, setWarningsOnly] = useState(false);
@@ -82,6 +94,11 @@ export function App() {
   const [compareLeftId, setCompareLeftId] = useState<string | null>(null);
   const [compareRightId, setCompareRightId] = useState<string | null>(null);
 
+  const tracesAbortRef = useRef<AbortController | null>(null);
+  const lastErrorToastRef = useRef<{ msg: string; at: number }>({ msg: '', at: 0 });
+  const sseRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSseFullMetaRef = useRef(false);
+
   const notify = useCallback(
     (tone: ToastItem['tone'], title: string, detail?: string) => {
       const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -92,6 +109,28 @@ export function App() {
     },
     [],
   );
+
+  const notifyErrorOnce = useCallback(
+    (title: string, err: unknown) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      const key = `${title}:${detail}`;
+      const now = Date.now();
+      if (lastErrorToastRef.current.msg === key && now - lastErrorToastRef.current.at < 5000) {
+        return;
+      }
+      lastErrorToastRef.current = { msg: key, at: now };
+      notify('error', title, detail);
+    },
+    [notify],
+  );
+
+  // Debounce search input before querying SQLite FTS5
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [search]);
 
   // Reset pagination to page 1 when search/filters change
   const handleSearchChange = (v: string) => {
@@ -118,6 +157,15 @@ export function App() {
     setPageSize(nextSize);
     setPageOffset(0);
   };
+  const handleClearFilters = () => {
+    setSearch('');
+    setDebouncedSearch('');
+    setProviderFilter('all');
+    setStatusFilter('all');
+    setWarningsOnly(false);
+    setStarredOnly(false);
+    setPageOffset(0);
+  };
   const handleSortChange = (col: SortColumn) => {
     if (col === sortBy) {
       setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
@@ -128,42 +176,89 @@ export function App() {
     setPageOffset(0);
   };
 
-  const fetchTraces = useCallback(async () => {
-    setLoadingTraces(true);
+  const fetchTraces = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      tracesAbortRef.current?.abort();
+      const controller = new AbortController();
+      tracesAbortRef.current = controller;
+
+      if (!opts?.silent) {
+        setLoadingTraces(true);
+      }
+      try {
+        const res = await api.getTraces(
+          {
+            q: debouncedSearch || undefined,
+            provider: providerFilter,
+            status: statusFilter,
+            hasWarnings: warningsOnly,
+            starredOnly,
+            sortBy,
+            sortDir,
+            limit: pageSize,
+            offset: pageOffset,
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
+        if (res.total > 0 && pageOffset >= res.total) {
+          const clampedOffset = Math.max(0, Math.floor((res.total - 1) / pageSize) * pageSize);
+          setPageOffset(clampedOffset);
+        }
+        setTraces(res.items);
+        setTotalTraces(res.total);
+        // Reuse unfiltered first-page items for the cross-view trace pool when no filter is active
+        const isUnfiltered =
+          !debouncedSearch &&
+          providerFilter === 'all' &&
+          statusFilter === 'all' &&
+          !warningsOnly &&
+          !starredOnly &&
+          pageOffset === 0 &&
+          sortBy === 'started_at' &&
+          sortDir === 'desc';
+        if (isUnfiltered) {
+          setRecentTraces(res.items);
+        }
+        setAuthLocked(false);
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+        if (err instanceof UnauthorizedError) {
+          setAuthLocked(true);
+        } else {
+          notifyErrorOnce('Failed to load traces', err);
+        }
+      } finally {
+        if (tracesAbortRef.current === controller) {
+          setLoadingTraces(false);
+        }
+      }
+    },
+    [
+      debouncedSearch,
+      providerFilter,
+      statusFilter,
+      warningsOnly,
+      starredOnly,
+      sortBy,
+      sortDir,
+      pageSize,
+      pageOffset,
+      authVersion,
+      notifyErrorOnce,
+    ],
+  );
+
+  const fetchRecentPool = useCallback(async () => {
     try {
-      const res = await api.getTraces({
-        q: search || undefined,
-        provider: providerFilter,
-        status: statusFilter,
-        hasWarnings: warningsOnly,
-        starredOnly,
-        sortBy,
-        sortDir,
-        limit: pageSize,
-        offset: pageOffset,
-      });
-      setTraces(res.items);
-      setTotalTraces(res.total);
-      setAuthLocked(false);
+      const res = await api.getTraces({ limit: 100, offset: 0, sortBy: 'started_at', sortDir: 'desc' });
+      setRecentTraces(res.items);
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         setAuthLocked(true);
       }
-    } finally {
-      setLoadingTraces(false);
     }
-  }, [
-    search,
-    providerFilter,
-    statusFilter,
-    warningsOnly,
-    starredOnly,
-    sortBy,
-    sortDir,
-    pageSize,
-    pageOffset,
-    authVersion,
-  ]);
+  }, [authVersion]);
 
   const fetchPendingBreakpoints = useCallback(async () => {
     try {
@@ -176,39 +271,132 @@ export function App() {
     }
   }, [authVersion]);
 
-  const fetchMeta = useCallback(async () => {
+  const fetchActivityMeta = useCallback(async () => {
     try {
-      const health = await api.getHealth();
-      setFts5Enabled(Boolean(health.fts5Enabled));
+      const [sessRes, analRes, alertRes, bpRes] = await Promise.all([
+        api.getSessions(),
+        api.getAnalytics(),
+        api.getAlerts(),
+        api.getPendingBreakpoints(),
+      ]);
+      setSessions(sessRes.sessions);
+      setAnalytics(analRes);
+      setAlerts(alertRes.alerts);
+      setUnreadAlertsCount(alertRes.unreadCount);
+      setPendingBreakpoints(bpRes.pending);
+      setMetaError(null);
+      setAuthLocked(false);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setAuthLocked(true);
+      } else {
+        notifyErrorOnce('Failed to refresh telemetry', err);
+      }
+    }
+  }, [authVersion, notifyErrorOnce]);
 
-      const [sessRes, analRes, setRes, alertRes, bpRes] = await Promise.all([
+  const fetchMeta = useCallback(async () => {
+    setMetaLoading(true);
+    try {
+      const [health, sessRes, analRes, setRes, alertRes, bpRes] = await Promise.all([
+        api.getHealth(),
         api.getSessions(),
         api.getAnalytics(),
         api.getSettings(),
         api.getAlerts(),
         api.getPendingBreakpoints(),
       ]);
+      setFts5Enabled(Boolean(health.fts5Enabled));
+      if (health.version) setServerVersion(health.version);
       setSessions(sessRes.sessions);
       setAnalytics(analRes);
       setSettings(setRes);
       setAlerts(alertRes.alerts);
       setUnreadAlertsCount(alertRes.unreadCount);
       setPendingBreakpoints(bpRes.pending);
+      setMetaError(null);
       setAuthLocked(false);
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         setAuthLocked(true);
+      } else {
+        const message = err instanceof Error ? err.message : 'Unable to reach Glassbox API';
+        setMetaError(message);
+        notifyErrorOnce('Server connection issue', err);
       }
+    } finally {
+      setMetaLoading(false);
     }
-  }, [authVersion]);
+  }, [authVersion, notifyErrorOnce]);
 
   useEffect(() => {
     fetchTraces();
+    return () => {
+      tracesAbortRef.current?.abort();
+    };
   }, [fetchTraces]);
 
   useEffect(() => {
     fetchMeta();
   }, [fetchMeta]);
+
+  // Keep refs to latest callbacks so EventSource NEVER tears down on filter/search/sort/page changes
+  const fetchTracesRef = useRef(fetchTraces);
+  const fetchMetaRef = useRef(fetchMeta);
+  const fetchActivityMetaRef = useRef(fetchActivityMeta);
+  const fetchRecentPoolRef = useRef(fetchRecentPool);
+  const fetchPendingBreakpointsRef = useRef(fetchPendingBreakpoints);
+  const notifyRef = useRef(notify);
+  const hasFiltersRef = useRef(false);
+
+  fetchTracesRef.current = fetchTraces;
+  fetchMetaRef.current = fetchMeta;
+  fetchActivityMetaRef.current = fetchActivityMeta;
+  fetchRecentPoolRef.current = fetchRecentPool;
+  fetchPendingBreakpointsRef.current = fetchPendingBreakpoints;
+  notifyRef.current = notify;
+  hasFiltersRef.current = Boolean(
+    debouncedSearch ||
+      providerFilter !== 'all' ||
+      statusFilter !== 'all' ||
+      warningsOnly ||
+      starredOnly ||
+      pageOffset > 0,
+  );
+
+  const scheduleSseRefresh = useCallback((includeFullMeta = false) => {
+    if (includeFullMeta) {
+      pendingSseFullMetaRef.current = true;
+    }
+    if (sseRefreshTimerRef.current) return;
+    sseRefreshTimerRef.current = setTimeout(() => {
+      sseRefreshTimerRef.current = null;
+      const doFullMeta = pendingSseFullMetaRef.current;
+      pendingSseFullMetaRef.current = false;
+      fetchTracesRef.current({ silent: true });
+      if (hasFiltersRef.current) {
+        fetchRecentPoolRef.current();
+      }
+      if (doFullMeta) {
+        fetchMetaRef.current();
+      } else {
+        fetchActivityMetaRef.current();
+      }
+    }, SSE_REFRESH_COALESCE_MS);
+  }, []);
+
+  // TTL-prune orphaned liveStreams (60s without update) only while streams exist
+  useEffect(() => {
+    if (liveStreams.length === 0) return;
+    const timer = setInterval(() => {
+      const cutoff = Date.now() - LIVE_STREAM_TTL_MS;
+      setLiveStreams((prev) => {
+        const next = prev.filter((s) => s._lastSeenMs > cutoff);
+        return next.length === prev.length ? prev : next;
+      });
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [liveStreams.length]);
 
   // Global Cmd+K / Ctrl+K shortcut
   useEffect(() => {
@@ -222,21 +410,31 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Live SSE telemetry, streaming tokens, breakpoints & alert stream
+  // Live SSE telemetry, streaming tokens, breakpoints & alert stream.
+  // Depends ONLY on [authLocked, authVersion, scheduleSseRefresh] so typing/filtering never disconnects SSE!
   useEffect(() => {
     if (authLocked) {
       setSseConnected(false);
       return;
     }
 
+    let hadDisconnected = false;
     const es = new EventSource(buildAuthorizedUrl('/api/stream'));
-    es.addEventListener('connected', () => setSseConnected(true));
-    es.onopen = () => setSseConnected(true);
-    es.onerror = () => setSseConnected(false);
 
-    const refreshAll = () => {
-      fetchTraces();
-      fetchMeta();
+    const handleConnected = () => {
+      setSseConnected(true);
+      if (hadDisconnected) {
+        hadDisconnected = false;
+        setLiveStreams([]);
+        scheduleSseRefresh(true);
+      }
+    };
+
+    es.addEventListener('connected', handleConnected);
+    es.onopen = handleConnected;
+    es.onerror = () => {
+      hadDisconnected = true;
+      setSseConnected(false);
     };
 
     es.addEventListener('trace_start', (ev) => {
@@ -245,12 +443,14 @@ export function App() {
           LiveStreamingTrace,
           'outputText' | 'ttftMs' | 'elapsedMs'
         >;
+        const now = Date.now();
         setLiveStreams((prev) => [
           {
             ...start,
             outputText: '',
             ttftMs: null,
             elapsedMs: 0,
+            _lastSeenMs: now,
           },
           ...prev.filter((s) => s.id !== start.id).slice(0, 9),
         ]);
@@ -267,6 +467,7 @@ export function App() {
           ttftMs: number | null;
           elapsedMs: number;
         };
+        const now = Date.now();
         setLiveStreams((prev) =>
           prev.map((s) =>
             s.id === delta.id
@@ -275,6 +476,7 @@ export function App() {
                   outputText: delta.outputText,
                   ttftMs: delta.ttftMs,
                   elapsedMs: delta.elapsedMs,
+                  _lastSeenMs: now,
                 }
               : s,
           ),
@@ -293,16 +495,16 @@ export function App() {
       } catch {
         // ignore parse error
       }
-      refreshAll();
+      scheduleSseRefresh(false);
     });
 
     es.addEventListener('breakpoint_paused', (ev) => {
       try {
         const bp = JSON.parse((ev as MessageEvent).data) as PendingBreakpoint;
         setPendingBreakpoints((prev) => [bp, ...prev.filter((p) => p.id !== bp.id)]);
-        notify('warn', `Breakpoint Hit: ${bp.ruleName}`, `${bp.agentName} · ${bp.model}`);
+        notifyRef.current('warn', `Breakpoint Hit: ${bp.ruleName}`, `${bp.agentName} · ${bp.model}`);
       } catch {
-        fetchPendingBreakpoints();
+        fetchPendingBreakpointsRef.current();
       }
     });
 
@@ -313,42 +515,62 @@ export function App() {
           setPendingBreakpoints((prev) => prev.filter((p) => p.id !== resolved.id));
         }
       } catch {
-        fetchPendingBreakpoints();
+        fetchPendingBreakpointsRef.current();
       }
     });
 
-    es.addEventListener('seed', refreshAll);
+    es.addEventListener('seed', () => scheduleSseRefresh(true));
     es.addEventListener('cleared', () => {
       setLiveStreams([]);
-      refreshAll();
+      scheduleSseRefresh(true);
     });
     es.addEventListener('alert', (ev) => {
       try {
         const alert = JSON.parse((ev as MessageEvent).data) as GuardrailAlert;
-        notify(alert.severity === 'critical' ? 'error' : 'warn', alert.title, alert.message);
+        notifyRef.current(
+          alert.severity === 'critical' ? 'error' : 'warn',
+          alert.title,
+          alert.message,
+        );
+        setAlerts((prev) => [alert, ...prev.filter((a) => a.id !== alert.id)].slice(0, 100));
+        if (!alert.acknowledged) {
+          setUnreadAlertsCount((c) => c + 1);
+        }
       } catch {
-        // ignore parse error
+        scheduleSseRefresh(false);
       }
-      fetchMeta();
     });
     es.addEventListener('settings', (ev) => {
       try {
         setSettings(JSON.parse((ev as MessageEvent).data) as GlassboxSettings);
       } catch {
-        fetchMeta();
+        scheduleSseRefresh(true);
       }
     });
 
     return () => {
       es.close();
+      if (sseRefreshTimerRef.current) {
+        clearTimeout(sseRefreshTimerRef.current);
+        sseRefreshTimerRef.current = null;
+      }
     };
-  }, [authLocked, authVersion, fetchTraces, fetchMeta, fetchPendingBreakpoints, notify]);
+  }, [authLocked, authVersion, scheduleSseRefresh]);
 
   const handleUpdateSettings = async (patch: Partial<GlassboxSettings>) => {
-    const next = await api.updateSettings(patch);
-    setSettings(next);
-    if (patch.proxyMode) {
-      notify('info', `Proxy mode -> ${patch.proxyMode.toUpperCase()}`);
+    try {
+      const next = await api.updateSettings(patch);
+      setSettings(next);
+      if (patch.proxyMode) {
+        notify('info', `Proxy mode -> ${patch.proxyMode.toUpperCase()}`);
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setAuthLocked(true);
+      } else {
+        notifyErrorOnce('Failed to update settings', err);
+      }
+      throw err;
     }
   };
 
@@ -356,12 +578,18 @@ export function App() {
     setSeeding(true);
     try {
       const res = await api.seedDemo();
-      await Promise.all([fetchTraces(), fetchMeta()]);
+      await Promise.all([fetchTraces(), fetchMeta(), fetchRecentPool()]);
       notify(
         'success',
         `Seeded ${res.tracesSeeded} multi-agent traces`,
         'Prompts, alerts & cassettes ready',
       );
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setAuthLocked(true);
+      } else {
+        notifyErrorOnce('Failed to seed demo data', err);
+      }
     } finally {
       setSeeding(false);
     }
@@ -370,6 +598,8 @@ export function App() {
   const handleUnlockAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
+    setUnlockingAuth(true);
+    const previousToken = getStoredAuthToken();
     setStoredAuthToken(authDraft);
     try {
       await api.getSettings();
@@ -377,24 +607,55 @@ export function App() {
       setAuthVersion((v) => v + 1);
       notify('success', 'Authenticated with Glassbox server');
     } catch (err) {
+      setStoredAuthToken(previousToken);
       if (err instanceof UnauthorizedError) {
         setAuthError('Invalid token. Check your --auth-token or GLASSBOX_AUTH_TOKEN value.');
       } else {
         setAuthError((err as Error).message);
       }
+    } finally {
+      setUnlockingAuth(false);
     }
   };
 
+  const renderSettingsUnavailable = () => (
+    <div className="rounded-xl border border-slate-800 bg-[#0c1018] p-10 text-center space-y-3">
+      {metaLoading ? (
+        <div className="text-sm text-slate-400">Loading Glassbox server configuration...</div>
+      ) : (
+        <>
+          <div className="flex items-center justify-center gap-2 text-sm font-medium text-amber-300">
+            <AlertTriangle className="w-4 h-4" />
+            Unable to load server settings
+          </div>
+          {metaError && <div className="text-xs font-mono text-slate-400">{metaError}</div>}
+          <button
+            type="button"
+            onClick={() => fetchMeta()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/30 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Retry Connection
+          </button>
+        </>
+      )}
+    </div>
+  );
+
   const totalWarnings =
     analytics?.warningsByCode.reduce((acc, w) => acc + w.count, 0) ?? 0;
+  const crossViewTraces = recentTraces.length > 0 ? recentTraces : traces;
 
   return (
     <Layout
       activeTab={activeTab}
       onTabChange={setActiveTab}
       proxyMode={settings?.proxyMode ?? 'passthrough'}
-      onModeChange={(mode) => handleUpdateSettings({ proxyMode: mode })}
+      onModeChange={(mode) => {
+        void handleUpdateSettings({ proxyMode: mode }).catch(() => undefined);
+      }}
       sseConnected={sseConnected}
+      serverVersion={serverVersion}
       traceCount={analytics?.totals.totalTraces ?? totalTraces}
       sessionCount={sessions.length}
       warningCount={totalWarnings}
@@ -403,7 +664,12 @@ export function App() {
       routingEnabled={settings?.routing?.enabled}
       recentAlerts={alerts}
       onSeedDemo={handleSeedDemo}
-      onOpenSettings={() => setShowSettings(true)}
+      onOpenSettings={() => {
+        if (!settings) {
+          void fetchMeta();
+        }
+        setShowSettings(true);
+      }}
       onOpenCommandPalette={() => setPaletteOpen(true)}
       seeding={seeding}
     >
@@ -432,9 +698,10 @@ export function App() {
           onWarningsOnlyChange={handleWarningsOnlyChange}
           starredOnly={starredOnly}
           onStarredOnlyChange={handleStarredOnlyChange}
+          onClearFilters={handleClearFilters}
           onRefresh={() => {
             fetchTraces();
-            fetchMeta();
+            fetchActivityMeta();
           }}
           onSeedDemo={handleSeedDemo}
           onOpenReplay={(id) => {
@@ -462,30 +729,41 @@ export function App() {
             setReplayTraceId(id);
             setActiveTab('replay');
           }}
-        />
-      )}
-
-      {activeTab === 'breakpoints' && settings && (
-        <BreakpointsView
-          settings={settings}
-          pending={pendingBreakpoints}
-          onUpdateSettings={handleUpdateSettings}
-          onRefreshPending={fetchPendingBreakpoints}
+          onDataChanged={() => {
+            fetchTraces({ silent: true });
+            fetchActivityMeta();
+          }}
           onNotify={notify}
         />
       )}
 
-      {activeTab === 'gateway' && settings && (
-        <GatewayRoutingView
-          settings={settings}
-          onUpdateSettings={handleUpdateSettings}
-          onNotify={notify}
-        />
-      )}
+      {activeTab === 'breakpoints' &&
+        (settings ? (
+          <BreakpointsView
+            settings={settings}
+            pending={pendingBreakpoints}
+            onUpdateSettings={handleUpdateSettings}
+            onRefreshPending={fetchPendingBreakpoints}
+            onNotify={notify}
+          />
+        ) : (
+          renderSettingsUnavailable()
+        ))}
+
+      {activeTab === 'gateway' &&
+        (settings ? (
+          <GatewayRoutingView
+            settings={settings}
+            onUpdateSettings={handleUpdateSettings}
+            onNotify={notify}
+          />
+        ) : (
+          renderSettingsUnavailable()
+        ))}
 
       {activeTab === 'compare' && (
         <CompareView
-          traces={traces}
+          traces={crossViewTraces}
           initialLeftId={compareLeftId}
           initialRightId={compareRightId}
         />
@@ -493,11 +771,12 @@ export function App() {
 
       {activeTab === 'replay' && (
         <ReplayView
-          traces={traces}
+          traces={crossViewTraces}
           initialTraceId={replayTraceId}
           onReplaySaved={() => {
-            fetchTraces();
-            fetchMeta();
+            fetchTraces({ silent: true });
+            fetchRecentPool();
+            fetchActivityMeta();
             notify('success', 'Time-Travel Replay saved');
           }}
         />
@@ -505,31 +784,42 @@ export function App() {
 
       {activeTab === 'prompts' && <PromptsView onNotify={notify} />}
 
-      {activeTab === 'evals' && <EvalsView />}
+      {activeTab === 'evals' && <EvalsView onNotify={notify} />}
 
-      {activeTab === 'guardrails' && settings && (
-        <GuardrailsView
-          settings={settings}
-          onUpdateSettings={handleUpdateSettings}
-          onInspectSession={(sid) => {
-            setFocusedSessionId(sid);
-            setActiveTab('sessions');
-          }}
-          onAlertsChanged={fetchMeta}
-          onNotify={notify}
-        />
-      )}
+      {activeTab === 'guardrails' &&
+        (settings ? (
+          <GuardrailsView
+            settings={settings}
+            alerts={alerts}
+            onUpdateSettings={handleUpdateSettings}
+            onInspectSession={(sid) => {
+              setFocusedSessionId(sid);
+              setActiveTab('sessions');
+            }}
+            onAlertsChanged={fetchActivityMeta}
+            onNotify={notify}
+          />
+        ) : (
+          renderSettingsUnavailable()
+        ))}
 
-      {activeTab === 'chaos' && settings && (
-        <ChaosCassettesView
-          settings={settings}
-          onUpdateSettings={handleUpdateSettings}
-        />
-      )}
+      {activeTab === 'chaos' &&
+        (settings ? (
+          <ChaosCassettesView
+            settings={settings}
+            onUpdateSettings={handleUpdateSettings}
+            onNotify={notify}
+          />
+        ) : (
+          renderSettingsUnavailable()
+        ))}
 
       {activeTab === 'analytics' && (
         <AnalyticsView
           analytics={analytics}
+          loading={metaLoading}
+          error={metaError}
+          onRetry={fetchMeta}
           onSelectSession={(sid) => {
             setFocusedSessionId(sid);
             setActiveTab('sessions');
@@ -542,11 +832,15 @@ export function App() {
           settings={settings}
           onUpdateSettings={handleUpdateSettings}
           onClose={() => setShowSettings(false)}
-          onDataChanged={() => {
+          onAuthTokenChanged={() => {
             setAuthVersion((v) => v + 1);
+          }}
+          onDataChanged={() => {
             fetchTraces();
+            fetchRecentPool();
             fetchMeta();
           }}
+          onNotify={notify}
         />
       )}
 
@@ -556,13 +850,19 @@ export function App() {
           onOpenBreakpointsTab={() => setActiveTab('breakpoints')}
           onResolved={() => {
             fetchPendingBreakpoints();
-            fetchTraces();
+            fetchTraces({ silent: true });
           }}
+          onNotify={notify}
         />
       )}
 
       {authLocked && (
-        <div className="fixed inset-0 z-[80] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Glassbox authentication required"
+          className="fixed inset-0 z-[80] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+        >
           <form
             onSubmit={handleUnlockAuth}
             className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0b1019] shadow-2xl p-6 space-y-4"
@@ -604,9 +904,10 @@ export function App() {
 
             <button
               type="submit"
-              className="w-full py-2 rounded-lg text-sm font-medium bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition-colors cursor-pointer"
+              disabled={unlockingAuth || !authDraft.trim()}
+              className="w-full py-2 rounded-lg text-sm font-medium bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 transition-colors cursor-pointer"
             >
-              Unlock Dashboard
+              {unlockingAuth ? 'Verifying...' : 'Unlock Dashboard'}
             </button>
           </form>
         </div>
@@ -615,7 +916,7 @@ export function App() {
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        traces={traces}
+        traces={crossViewTraces}
         sessions={sessions}
         onNavigate={setActiveTab}
         onSelectTraceReplay={(id) => {
@@ -626,9 +927,15 @@ export function App() {
           setFocusedSessionId(sid);
           setActiveTab('sessions');
         }}
-        onSwitchMode={(m) => handleUpdateSettings({ proxyMode: m })}
+        onSwitchMode={(m) => {
+          void handleUpdateSettings({ proxyMode: m }).catch(() => undefined);
+        }}
         onSeedDemo={handleSeedDemo}
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={() => {
+          if (!settings) void fetchMeta();
+          setShowSettings(true);
+        }}
+        onNotify={notify}
       />
 
       <ToastStack

@@ -52,6 +52,43 @@ export function buildAuthorizedUrl(pathWithQuery: string): string {
   return `${pathWithQuery}${sep}token=${encodeURIComponent(token)}`;
 }
 
+export async function downloadAuthorizedFile(
+  pathWithQuery: string,
+  fallbackFilename: string,
+): Promise<void> {
+  const token = getStoredAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.authorization = `Bearer ${token}`;
+  }
+  const res = await fetch(pathWithQuery, { headers });
+  if (res.status === 401) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new UnauthorizedError((errBody as { error?: string }).error || 'Unauthorized');
+  }
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error((errBody as { error?: string }).error || `Export failed (${res.status})`);
+  }
+
+  const disposition = res.headers.get('content-disposition') || '';
+  const filenameMatch = disposition.match(/filename="?([^";\n]+)"?/i);
+  const filename = filenameMatch?.[1]?.trim() || fallbackFilename;
+
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+}
+
 export class UnauthorizedError extends Error {
   constructor(message = 'Authentication token required') {
     super(message);
@@ -95,7 +132,10 @@ export const api = {
       pendingBreakpoints: number;
     }>('/api/health'),
 
-  getTraces: (params: Record<string, string | number | boolean | undefined> = {}) => {
+  getTraces: (
+    params: Record<string, string | number | boolean | undefined> = {},
+    signal?: AbortSignal,
+  ) => {
     const sp = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== '' && v !== 'all' && v !== false) {
@@ -105,6 +145,7 @@ export const api = {
     const qs = sp.toString();
     return request<{ items: TraceSummary[]; total: number; limit: number; offset: number }>(
       `/api/traces${qs ? `?${qs}` : ''}`,
+      signal ? { signal } : undefined,
     );
   },
 
@@ -303,21 +344,29 @@ export const api = {
 };
 
 export function formatUsd(amount: number): string {
-  if (amount === 0) return '$0.00';
-  if (amount < 0.0001) return `$${amount.toFixed(6)}`;
-  if (amount < 0.01) return `$${amount.toFixed(5)}`;
-  return `$${amount.toFixed(4)}`;
+  if (!Number.isFinite(amount) || amount === 0) return '$0.00';
+  const sign = amount < 0 ? '-' : '';
+  const abs = Math.abs(amount);
+  if (abs < 0.0001) return `${sign}$${abs.toFixed(6)}`;
+  if (abs < 0.01) return `${sign}$${abs.toFixed(5)}`;
+  return `${sign}$${abs.toFixed(4)}`;
 }
 
 export function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
+  if (!Number.isFinite(n)) return '0';
+  const sign = n < 0 ? '-' : '';
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}k`;
+  return `${sign}${abs}`;
 }
 
 export function formatDuration(ms: number): string {
-  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
-  return `${ms}ms`;
+  if (!Number.isFinite(ms)) return '0ms';
+  const sign = ms < 0 ? '-' : '';
+  const abs = Math.abs(ms);
+  if (abs >= 1000) return `${sign}${(abs / 1000).toFixed(2)}s`;
+  return `${sign}${abs}ms`;
 }
 
 export function formatRelativeTime(iso: string): string {

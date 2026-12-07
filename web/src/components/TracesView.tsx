@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -6,12 +6,14 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns2,
+  FilterX,
   Radio,
   RefreshCw,
   Search,
   Star,
   Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   api,
@@ -59,6 +61,7 @@ interface TracesViewProps {
   onWarningsOnlyChange: (v: boolean) => void;
   starredOnly: boolean;
   onStarredOnlyChange: (v: boolean) => void;
+  onClearFilters: () => void;
   onRefresh: () => void;
   onSeedDemo: () => void;
   onOpenReplay: (traceId: string) => void;
@@ -91,6 +94,7 @@ export function TracesView({
   onWarningsOnlyChange,
   starredOnly,
   onStarredOnlyChange,
+  onClearFilters,
   onRefresh,
   onSeedDemo,
   onOpenReplay,
@@ -104,6 +108,7 @@ export function TracesView({
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [focusedIndex, setFocusedIndex] = useState<number>(-1);
   const [showQuickStart, setShowQuickStart] = useState(false);
+  const rowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -117,8 +122,11 @@ export function TracesView({
       .then((t) => {
         if (!cancelled) setDetail(t);
       })
-      .catch(() => {
-        if (!cancelled) setDetail(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setDetail(null);
+          onNotify('error', 'Failed to load trace details', (err as Error).message);
+        }
       })
       .finally(() => {
         if (!cancelled) setDetailLoading(false);
@@ -126,7 +134,22 @@ export function TracesView({
     return () => {
       cancelled = true;
     };
-  }, [selectedId]);
+  }, [selectedId, onNotify]);
+
+  // Clamp focusedIndex when traces list shrinks
+  useEffect(() => {
+    setFocusedIndex((idx) => {
+      if (traces.length === 0) return -1;
+      if (idx >= traces.length) return traces.length - 1;
+      return idx;
+    });
+  }, [traces.length]);
+
+  useEffect(() => {
+    if (focusedIndex >= 0) {
+      rowRefs.current[focusedIndex]?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [focusedIndex]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -135,15 +158,16 @@ export function TracesView({
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT')
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
       ) {
         return;
       }
-
-      if (e.key === 'Escape' && selectedId) {
-        setSelectedId(null);
+      // Do not hijack keyboard events while a higher-level dialog is open
+      if (document.querySelector('[role="dialog"][aria-modal="true"]') && !selectedId) {
         return;
       }
+
       if (traces.length === 0) return;
 
       if (e.key === 'j' || e.key === 'ArrowDown') {
@@ -163,12 +187,15 @@ export function TracesView({
 
   const handleToggleStar = async (e: React.MouseEvent, t: TraceSummary) => {
     e.stopPropagation();
-    await api.updateTraceMeta(t.id, { starred: !t.starred });
-    onRefresh();
+    try {
+      await api.updateTraceMeta(t.id, { starred: !t.starred });
+      onRefresh();
+    } catch (err) {
+      onNotify('error', 'Failed to update bookmark', (err as Error).message);
+    }
   };
 
-  const handleToggleCompare = (e: React.MouseEvent, id: string) => {
-    e.stopPropagation();
+  const toggleCompareId = (id: string) => {
     setCompareIds((prev) => {
       if (prev.includes(id)) return prev.filter((x) => x !== id);
       if (prev.length >= 2) return [prev[1]!, id];
@@ -178,11 +205,15 @@ export function TracesView({
 
   const handleClear = async () => {
     if (!window.confirm('Clear all captured traces from SQLite?')) return;
-    await api.clearTraces();
-    setSelectedId(null);
-    setCompareIds([]);
-    onRefresh();
-    onNotify('info', 'All traces cleared');
+    try {
+      await api.clearTraces();
+      setSelectedId(null);
+      setCompareIds([]);
+      onRefresh();
+      onNotify('info', 'All traces cleared');
+    } catch (err) {
+      onNotify('error', 'Failed to clear traces', (err as Error).message);
+    }
   };
 
   const renderSortIcon = (col: SortColumn) => {
@@ -194,10 +225,21 @@ export function TracesView({
     );
   };
 
-  const pageStart = totalTraces === 0 ? 0 : pageOffset + 1;
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      providerFilter !== 'all' ||
+      statusFilter !== 'all' ||
+      warningsOnly ||
+      starredOnly,
+  );
+  const dbTotalTraces = analytics?.totals.totalTraces ?? totalTraces;
+  const isTrulyEmptyDb = !loading && dbTotalTraces === 0 && totalTraces === 0 && traces.length === 0 && liveStreams.length === 0 && !hasActiveFilters;
+  const isEmptyFilteredResult = !loading && traces.length === 0 && liveStreams.length === 0 && (hasActiveFilters || dbTotalTraces > 0);
+
+  const pageStart = totalTraces === 0 ? 0 : Math.min(totalTraces, pageOffset + 1);
   const pageEnd = Math.min(totalTraces, pageOffset + traces.length);
   const totalPages = Math.max(1, Math.ceil(totalTraces / pageSize));
-  const currentPage = Math.floor(pageOffset / pageSize) + 1;
+  const currentPage = Math.min(totalPages, Math.floor(pageOffset / pageSize) + 1);
 
   const totals = analytics?.totals;
 
@@ -242,7 +284,7 @@ export function TracesView({
               {formatTokens(totals.totalCachedTokens)} cached tokens
             </div>
           </div>
-          <div className="rounded-xl border border-slate-800/90 bg-[#0c1018] p-3.5">
+          <div className="rounded-xl border border-slate-800/90 bg-[#0c1018] p-3.5 col-span-2 lg:col-span-1">
             <div className="text-[11px] text-slate-400">Reliability & Privacy</div>
             <div className="text-xl font-bold font-mono text-amber-200 mt-0.5">
               {totals.errorRatePct}% err
@@ -262,21 +304,35 @@ export function TracesView({
             <input
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
+              aria-label="Search traces"
               placeholder={
                 fts5Enabled
                   ? 'Full-text FTS5 search prompts, models, responses, tags, notes...'
                   : 'Search prompts, models, responses, tags...'
               }
-              className="w-full pl-9 pr-16 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/50"
+              className="w-full pl-9 pr-20 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/50"
             />
-            {fts5Enabled && (
-              <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[9px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/25 text-cyan-300">
-                FTS5
-              </span>
-            )}
+            <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => onSearchChange('')}
+                  aria-label="Clear search query"
+                  className="text-slate-500 hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+              {fts5Enabled && (
+                <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/25 text-cyan-300">
+                  FTS5
+                </span>
+              )}
+            </div>
           </div>
 
           <select
+            aria-label="Filter by provider"
             value={providerFilter}
             onChange={(e) => onProviderChange(e.target.value as Provider | 'all')}
             className="px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
@@ -291,6 +347,7 @@ export function TracesView({
           </select>
 
           <select
+            aria-label="Filter by status"
             value={statusFilter}
             onChange={(e) => onStatusChange(e.target.value as TraceStatus | 'all')}
             className="px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
@@ -303,6 +360,7 @@ export function TracesView({
           </select>
 
           <button
+            type="button"
             onClick={() => setShowQuickStart(!showQuickStart)}
             className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium border cursor-pointer ${
               showQuickStart
@@ -315,16 +373,20 @@ export function TracesView({
           </button>
 
           <button
+            type="button"
             onClick={onRefresh}
+            aria-label="Refresh traces"
             title="Refresh"
             className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-400 hover:text-white cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
           </button>
 
-          {totalTraces > 0 && (
+          {dbTotalTraces > 0 && (
             <button
+              type="button"
               onClick={handleClear}
+              aria-label="Clear all traces"
               title="Clear all traces"
               className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-400 hover:text-rose-300 cursor-pointer"
             >
@@ -337,6 +399,7 @@ export function TracesView({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
+              type="button"
               onClick={() => onWarningsOnlyChange(!warningsOnly)}
               className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] border cursor-pointer ${
                 warningsOnly
@@ -348,6 +411,7 @@ export function TracesView({
               Warnings Only
             </button>
             <button
+              type="button"
               onClick={() => onStarredOnlyChange(!starredOnly)}
               className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] border cursor-pointer ${
                 starredOnly
@@ -359,6 +423,7 @@ export function TracesView({
               Bookmarked
             </button>
             <button
+              type="button"
               onClick={() => onProviderChange(providerFilter === 'mcp' ? 'all' : 'mcp')}
               className={`px-2.5 py-1 rounded-full text-[11px] border cursor-pointer ${
                 providerFilter === 'mcp'
@@ -369,6 +434,7 @@ export function TracesView({
               MCP Tool Calls
             </button>
             <button
+              type="button"
               onClick={() => onStatusChange(statusFilter === 'error' ? 'all' : 'error')}
               className={`px-2.5 py-1 rounded-full text-[11px] border cursor-pointer ${
                 statusFilter === 'error'
@@ -378,17 +444,49 @@ export function TracesView({
             >
               Errors Only
             </button>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={onClearFilters}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] border border-cyan-500/30 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20 cursor-pointer"
+              >
+                <FilterX className="w-3 h-3" />
+                Clear Filters
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2 text-[11px] text-slate-500">
             {compareIds.length === 2 ? (
-              <button
-                onClick={() => onOpenCompare(compareIds[0]!, compareIds[1]!)}
-                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400 cursor-pointer"
-              >
-                <Columns2 className="w-3.5 h-3.5" />
-                Compare 2 Selected Traces
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onOpenCompare(compareIds[0]!, compareIds[1]!)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400 cursor-pointer"
+                >
+                  <Columns2 className="w-3.5 h-3.5" />
+                  Compare 2 Selected Traces
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCompareIds([])}
+                  aria-label="Clear compare selection"
+                  className="p-1 rounded text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : compareIds.length === 1 ? (
+              <span className="inline-flex items-center gap-1.5 font-mono text-cyan-300">
+                1 selected ({compareIds[0]}) — select 1 more to diff
+                <button
+                  type="button"
+                  onClick={() => setCompareIds([])}
+                  className="text-slate-400 hover:text-white underline cursor-pointer"
+                >
+                  clear
+                </button>
+              </span>
             ) : (
               <span className="hidden sm:inline font-mono">
                 j/k navigate · ↵ inspect · select 2 checkboxes to diff
@@ -420,7 +518,7 @@ export function TracesView({
                   <span className="text-slate-400">{ls.agentName}</span>
                 </div>
                 <div className="font-mono text-[11px] text-cyan-300">
-                  TTFT {ls.ttftMs ?? '…'}ms · {formatDuration(ls.elapsedMs)}
+                  TTFT {ls.ttftMs !== null ? `${ls.ttftMs}ms` : '…'} · {formatDuration(ls.elapsedMs)}
                 </div>
               </div>
               <div className="text-[11px] text-slate-400 truncate">
@@ -435,17 +533,38 @@ export function TracesView({
         </div>
       )}
 
-      {/* Traces Table or Empty Onboarding */}
-      {!loading && traces.length === 0 && liveStreams.length === 0 && totalTraces === 0 ? (
+      {/* Traces Table, Empty Filtered State, or Truly Empty DB Onboarding */}
+      {isTrulyEmptyDb ? (
         <QuickStartCards onSeedDemo={onSeedDemo} />
+      ) : isEmptyFilteredResult ? (
+        <div className="rounded-xl border border-slate-800/90 bg-[#0c1018] p-10 text-center space-y-3">
+          <div className="text-sm font-medium text-slate-200">
+            No traces match your active filters
+          </div>
+          <div className="text-xs text-slate-400">
+            {dbTotalTraces > 0
+              ? `${dbTotalTraces.toLocaleString()} total trace(s) exist in SQLite, but none matched your current search or filter criteria.`
+              : 'Try broadening your search query or clearing active filters.'}
+          </div>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={onClearFilters}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-slate-950 cursor-pointer"
+            >
+              <FilterX className="w-3.5 h-3.5" />
+              Clear All Filters
+            </button>
+          )}
+        </div>
       ) : (
         <div className="rounded-xl border border-slate-800/90 bg-[#0c1018] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-xs border-collapse">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-950/70 text-[11px] text-slate-400 uppercase tracking-wider">
-                  <th className="py-2.5 pl-3 pr-1 w-8 text-left" />
-                  <th className="py-2.5 px-2 w-8 text-left" />
+                  <th className="py-2.5 pl-3 pr-1 w-8 text-left" aria-label="Select to compare" />
+                  <th className="py-2.5 px-2 w-8 text-left" aria-label="Bookmark" />
                   <th
                     onClick={() => onSortChange('started_at')}
                     className="py-2.5 px-3 text-left cursor-pointer hover:text-white select-none"
@@ -482,27 +601,48 @@ export function TracesView({
                   return (
                     <tr
                       key={t.id}
-                      onClick={() => setSelectedId(t.id)}
+                      ref={(el) => {
+                        rowRefs.current[idx] = el;
+                      }}
+                      onClick={() => {
+                        setFocusedIndex(idx);
+                        setSelectedId(t.id);
+                      }}
                       className={`transition-colors cursor-pointer ${
                         isFocused ? 'bg-cyan-500/8' : 'hover:bg-slate-900/55'
                       }`}
                     >
-                      <td className="py-2.5 pl-3 pr-1" onClick={(e) => handleToggleCompare(e, t.id)}>
+                      <td
+                        className="py-2.5 pl-3 pr-1"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <input
                           type="checkbox"
                           checked={isChecked}
-                          onChange={() => undefined}
+                          onChange={() => toggleCompareId(t.id)}
+                          aria-label={`Select trace ${t.id} for comparison`}
                           className="accent-cyan-400 cursor-pointer"
                         />
                       </td>
-                      <td className="py-2.5 px-1.5" onClick={(e) => handleToggleStar(e, t)}>
-                        <Star
-                          className={`w-3.5 h-3.5 ${
-                            t.starred
-                              ? 'text-amber-400 fill-amber-400'
-                              : 'text-slate-600 hover:text-amber-300'
-                          }`}
-                        />
+                      <td
+                        className="py-2.5 px-1.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => handleToggleStar(e, t)}
+                          aria-label={t.starred ? `Unbookmark trace ${t.id}` : `Bookmark trace ${t.id}`}
+                          aria-pressed={t.starred}
+                          className="p-0.5 rounded hover:bg-slate-800 cursor-pointer"
+                        >
+                          <Star
+                            className={`w-3.5 h-3.5 ${
+                              t.starred
+                                ? 'text-amber-400 fill-amber-400'
+                                : 'text-slate-600 hover:text-amber-300'
+                            }`}
+                          />
+                        </button>
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
                         <div className="font-medium text-slate-200">{t.agentName}</div>
@@ -560,7 +700,7 @@ export function TracesView({
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono text-slate-300 whitespace-nowrap">
                         <div>{formatDuration(t.durationMs)}</div>
-                        {t.ttftMs && (
+                        {t.ttftMs !== null && (
                           <div className="text-[10px] text-cyan-400">TTFT {t.ttftMs}ms</div>
                         )}
                       </td>
@@ -584,6 +724,7 @@ export function TracesView({
               <div className="flex items-center gap-1.5 text-slate-400">
                 <span>Rows:</span>
                 <select
+                  aria-label="Rows per page"
                   value={pageSize}
                   onChange={(e) => onPageSizeChange(Number(e.target.value))}
                   className="px-2 py-1 rounded bg-slate-900 border border-slate-800 text-xs font-mono text-slate-200"
@@ -595,6 +736,8 @@ export function TracesView({
               </div>
               <div className="flex items-center gap-1 font-mono text-slate-300">
                 <button
+                  type="button"
+                  aria-label="Previous page"
                   disabled={pageOffset === 0}
                   onClick={() => onPageChange(Math.max(0, pageOffset - pageSize))}
                   className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 disabled:opacity-35 cursor-pointer"
@@ -605,6 +748,8 @@ export function TracesView({
                   Page {currentPage} / {totalPages}
                 </span>
                 <button
+                  type="button"
+                  aria-label="Next page"
                   disabled={pageOffset + pageSize >= totalTraces}
                   onClick={() => onPageChange(pageOffset + pageSize)}
                   className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 disabled:opacity-35 cursor-pointer"

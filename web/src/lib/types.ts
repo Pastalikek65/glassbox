@@ -176,7 +176,15 @@ export interface CacheBreakAnalysis {
   divergeOffset: number;
   divergeLine: number;
   reason: string;
-  suspectedPattern: 'timestamp' | 'uuid' | 'request_id' | 'dynamic_edit' | 'none';
+  suspectedPattern:
+    | 'timestamp'
+    | 'uuid'
+    | 'request_id'
+    | 'dynamic_edit'
+    | 'tool_schema_order'
+    | 'tool_schema_edit'
+    | 'message_prefix'
+    | 'none';
   wastedTokens: number;
   estimatedWastedUsd: number;
   prevSnippet: string;
@@ -424,6 +432,7 @@ export interface EvalMatrixCell {
     assertion: EvalAssertion;
     passed: boolean;
     message: string;
+    judgeMode?: 'llm' | 'heuristic';
   }>;
 }
 
@@ -503,6 +512,7 @@ export interface EvalRunResult {
       assertion: EvalAssertion;
       passed: boolean;
       message: string;
+      judgeMode?: 'llm' | 'heuristic';
     }>;
   }>;
 }
