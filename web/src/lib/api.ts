@@ -250,6 +250,14 @@ export const api = {
     }),
 
   getCassettes: () => request<{ cassettes: CassetteRecord[] }>('/api/cassettes'),
+  importCassettes: (payload: { cassettes: CassetteRecord[] } | CassetteRecord[]) =>
+    request<{ ok: boolean; importedCount: number; skippedCount: number }>(
+      '/api/cassettes/import',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
   deleteCassette: (id: string) =>
     request<{ ok: boolean }>(`/api/cassettes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   clearCassettes: () => request<{ ok: boolean }>('/api/cassettes', { method: 'DELETE' }),

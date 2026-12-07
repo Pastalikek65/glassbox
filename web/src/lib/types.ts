@@ -1,7 +1,26 @@
-export type Provider = 'openai' | 'anthropic' | 'gemini' | 'ollama' | 'mcp' | 'custom';
+export type Provider =
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'ollama'
+  | 'mcp'
+  | 'azure'
+  | 'bedrock'
+  | 'custom';
 export type ProxyMode = 'passthrough' | 'record' | 'replay' | 'chaos';
 export type TraceStatus = 'ok' | 'error' | 'cached' | 'chaos_injected' | 'streaming';
 export type DiagnosticSeverity = 'info' | 'warn' | 'critical';
+export type DiagnosticCode =
+  | 'TOOL_SCHEMA_BLOAT'
+  | 'TOOL_OUTPUT_BLOAT'
+  | 'CONTEXT_PRESSURE'
+  | 'REPEATED_TOOL_LOOP'
+  | 'HIGH_COST_CALL'
+  | 'EMPTY_RESPONSE'
+  | 'PII_DETECTED'
+  | 'CACHE_PREFIX_BROKEN'
+  | 'CACHE_CONTROL_MISSED'
+  | 'CACHE_CONTROL_INVALID';
 
 export type RedactionRuleId =
   | 'openai_key'
@@ -48,7 +67,7 @@ export interface ContextBreakdown {
 }
 
 export interface DiagnosticWarning {
-  code: string;
+  code: DiagnosticCode | (string & {});
   severity: DiagnosticSeverity;
   title: string;
   detail: string;
@@ -78,6 +97,7 @@ export interface TraceRecord {
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
+  cacheCreationTokens?: number;
   totalTokens: number;
   costUsd: number;
   temperature: number | null;
@@ -211,6 +231,9 @@ export interface CassetteRecord {
   endpoint: string;
   streamed: boolean;
   httpStatus: number;
+  responseHeaders?: Record<string, string>;
+  responseBody?: unknown;
+  sseChunks?: string[] | null;
   inputTokens: number;
   outputTokens: number;
   hitCount: number;
@@ -290,10 +313,13 @@ export interface CustomModelPricing {
   contextLimit?: number;
 }
 
+export type BreakpointPhase = 'request' | 'response' | 'both';
+
 export interface BreakpointRule {
   id: string;
   name: string;
   enabled: boolean;
+  phase?: BreakpointPhase;
   provider?: Provider | 'all';
   modelContains?: string;
   agentContains?: string;
@@ -311,6 +337,7 @@ export interface PendingBreakpoint {
   traceId: string;
   ruleId: string;
   ruleName: string;
+  phase?: 'request' | 'response';
   sessionId: string;
   agentName: string;
   provider: Provider;
@@ -319,6 +346,8 @@ export interface PendingBreakpoint {
   method: string;
   headers: Record<string, string>;
   requestBody: unknown;
+  responseStatusCode?: number;
+  responseBody?: unknown;
   createdAt: string;
   expiresAt: string;
 }
@@ -326,6 +355,7 @@ export interface PendingBreakpoint {
 export interface BreakpointResolution {
   action: 'resume' | 'mock' | 'abort';
   modifiedBody?: unknown;
+  modifiedStatusCode?: number;
   mockStatusCode?: number;
   mockBody?: unknown;
   abortStatusCode?: number;
@@ -354,6 +384,8 @@ export interface SecurityConfig {
   allowPrivateUpstreams: boolean;
   maxBodyBytes: number;
   requireAuthToken: boolean;
+  strictReplay?: boolean;
+  upstreamTimeoutMs?: number;
 }
 
 export interface DbHealthStats {
@@ -383,6 +415,8 @@ export interface GlassboxSettings {
     gemini: string;
     ollama: string;
     mcp?: string;
+    azure?: string;
+    bedrock?: string;
   };
   guardrails: GuardrailConfig;
   routing: RoutingConfig;

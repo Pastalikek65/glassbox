@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Ban, Bug, Clock, ExternalLink, Play } from 'lucide-react';
 import { api } from '../lib/api';
 import type { PendingBreakpoint } from '../lib/types';
+import { BreakpointPhaseBadge } from './Badges';
 
 interface BreakpointInterceptModalProps {
   pending: PendingBreakpoint[];
@@ -40,6 +41,8 @@ export function BreakpointInterceptModal({
 
   if (!first) return null;
 
+  const isResponse = first.phase === 'response';
+
   const quickResume = async () => {
     setResolving(true);
     try {
@@ -76,15 +79,43 @@ export function BreakpointInterceptModal({
       aria-live="assertive"
       className="fixed bottom-4 left-4 right-4 md:left-64 md:right-6 z-50 max-w-2xl mx-auto"
     >
-      <div className="rounded-2xl border border-rose-500/45 bg-[#120911]/95 backdrop-blur shadow-[0_0_32px_rgba(244,63,94,0.22)] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div
+        className={`rounded-2xl border backdrop-blur px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+          isResponse
+            ? 'border-violet-500/45 bg-[#100a18]/95 shadow-[0_0_32px_rgba(139,92,246,0.22)]'
+            : 'border-rose-500/45 bg-[#120911]/95 shadow-[0_0_32px_rgba(244,63,94,0.22)]'
+        }`}
+      >
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-rose-500/20 border border-rose-500/40 flex items-center justify-center shrink-0">
-            <Bug className="w-4 h-4 text-rose-300 animate-pulse" />
+          <div
+            className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${
+              isResponse
+                ? 'bg-violet-500/20 border-violet-500/40'
+                : 'bg-rose-500/20 border-rose-500/40'
+            }`}
+          >
+            <Bug
+              className={`w-4 h-4 animate-pulse ${
+                isResponse ? 'text-violet-300' : 'text-rose-300'
+              }`}
+            />
           </div>
           <div className="min-w-0">
             <div className="text-xs font-semibold text-white flex flex-wrap items-center gap-2">
               <span>Breakpoint Hit ({pending.length} paused)</span>
-              <span className="font-mono text-[11px] text-rose-300">{first.model}</span>
+              <BreakpointPhaseBadge phase={first.phase ?? 'request'} />
+              {isResponse && (
+                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/35 text-cyan-200">
+                  HTTP {first.responseStatusCode ?? 200}
+                </span>
+              )}
+              <span
+                className={`font-mono text-[11px] ${
+                  isResponse ? 'text-violet-300' : 'text-rose-300'
+                }`}
+              >
+                {first.model}
+              </span>
               <span
                 className={`inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded border ${
                   remainSec <= 15
@@ -97,7 +128,8 @@ export function BreakpointInterceptModal({
               </span>
             </div>
             <div className="text-[11px] text-slate-300 truncate">
-              Rule "{first.ruleName}" paused {first.agentName} ({first.endpoint})
+              Rule "{first.ruleName}" paused {isResponse ? 'inbound response for' : 'request from'}{' '}
+              {first.agentName} ({first.endpoint})
             </div>
           </div>
         </div>
@@ -119,12 +151,16 @@ export function BreakpointInterceptModal({
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/35 disabled:opacity-50 cursor-pointer"
           >
             <Play className="w-3 h-3 fill-current" />
-            Resume
+            {isResponse ? 'Deliver' : 'Resume'}
           </button>
           <button
             type="button"
             onClick={onOpenBreakpointsTab}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-500 hover:bg-rose-400 text-slate-950 cursor-pointer"
+            className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-950 cursor-pointer ${
+              isResponse
+                ? 'bg-violet-400 hover:bg-violet-300'
+                : 'bg-rose-500 hover:bg-rose-400'
+            }`}
           >
             <ExternalLink className="w-3 h-3" />
             Inspect & Edit

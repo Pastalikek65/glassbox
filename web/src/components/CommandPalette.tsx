@@ -69,10 +69,14 @@ export function CommandPalette({
   }, [open]);
 
   const actions = useMemo<CommandAction[]>(() => {
-    const triggerExport = (format: 'otlp' | 'html', filename: string) => {
-      void downloadAuthorizedFile(`/api/export?format=${format}`, filename).catch((err) => {
-        onNotify?.('error', 'Export failed', (err as Error).message);
-      });
+    const triggerExport = (format: 'otlp' | 'html' | 'har' | 'markdown', filename: string) => {
+      void downloadAuthorizedFile(`/api/export?format=${format}`, filename)
+        .then(() => {
+          onNotify?.('success', `Exported ${filename}`);
+        })
+        .catch((err) => {
+          onNotify?.('error', 'Export failed', (err as Error).message);
+        });
     };
 
     const base: CommandAction[] = [
@@ -106,6 +110,22 @@ export function CommandPalette({
         label: 'Download Standalone HTML Report',
         icon: Download,
         run: () => triggerExport('html', 'glassbox-report.html'),
+      },
+      {
+        id: 'act_har',
+        group: 'Export',
+        label: 'Export HAR 1.2 (.har)',
+        hint: 'HTTP Archive network trace bundle',
+        icon: Download,
+        run: () => triggerExport('har', 'glassbox-traces.har'),
+      },
+      {
+        id: 'act_markdown',
+        group: 'Export',
+        label: 'Export Markdown (.md)',
+        hint: 'Readable trace & session transcript',
+        icon: Download,
+        run: () => triggerExport('markdown', 'glassbox-traces.md'),
       },
     ];
 

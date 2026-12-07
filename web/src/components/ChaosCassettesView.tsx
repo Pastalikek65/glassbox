@@ -1,16 +1,29 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
+  Copy,
   Database,
   DatabaseZap,
+  Download,
+  Eye,
   Flame,
+  Lock,
   Radio,
   RefreshCw,
   ShieldCheck,
   Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
-import { api, formatRelativeTime, formatTokens } from '../lib/api';
+import {
+  api,
+  downloadAuthorizedFile,
+  formatRelativeTime,
+  formatTokens,
+} from '../lib/api';
 import type { CassetteRecord, ChaosConfig, GlassboxSettings, ProxyMode } from '../lib/types';
 import { ProviderBadge } from './Badges';
+import { JsonTreeViewer } from './traces/JsonTreeViewer';
 
 interface ChaosCassettesViewProps {
   settings: GlassboxSettings;
@@ -62,8 +75,27 @@ export function ChaosCassettesView({
 }: ChaosCassettesViewProps) {
   const [cassettes, setCassettes] = useState<CassetteRecord[]>([]);
   const [chaos, setChaos] = useState<ChaosConfig>(settings.chaos);
+  const [exportingCassettes, setExportingCassettes] = useState(false);
+  const [importingCassettes, setImportingCassettes] = useState(false);
+  const [inspectedCassette, setInspectedCassette] = useState<CassetteRecord | null>(null);
+  const [copiedCacheKey, setCopiedCacheKey] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const draggingRef = useRef(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const strictReplay = Boolean(settings.security?.strictReplay);
+
+  useEffect(() => {
+    if (!inspectedCassette) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setInspectedCassette(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [inspectedCassette]);
 
   useEffect(() => {
     if (!draggingRef.current) {
@@ -135,6 +167,82 @@ export function ChaosCassettesView({
     });
   };
 
+  const handleToggleStrictReplay = async () => {
+    try {
+      await onUpdateSettings({
+        security: {
+          ...settings.security,
+          strictReplay: !strictReplay,
+        },
+      });
+      onNotify?.(
+        'info',
+        !strictReplay ? 'Strict Replay Mode enabled' : 'Strict Replay Mode disabled',
+        !strictReplay
+          ? 'Cassette misses will return HTTP 404 (zero paid calls)'
+          : 'Cassette misses will fall back to live upstream APIs',
+      );
+    } catch {
+      // error toast handled by App
+    }
+  };
+
+  const handleExportCassettes = async () => {
+    setExportingCassettes(true);
+    try {
+      await downloadAuthorizedFile('/api/cassettes/export', 'glassbox-cassettes.json');
+      onNotify?.('success', 'Exported glassbox-cassettes.json');
+    } catch (err) {
+      onNotify?.('error', 'Failed to export cassettes', (err as Error).message);
+    } finally {
+      setExportingCassettes(false);
+    }
+  };
+
+  const handleImportFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setImportingCassettes(true);
+    try {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText) as unknown;
+      let list: CassetteRecord[] | null = null;
+      if (Array.isArray(parsed)) {
+        list = parsed as CassetteRecord[];
+      } else if (
+        parsed &&
+        typeof parsed === 'object' &&
+        Array.isArray((parsed as { cassettes?: unknown }).cassettes)
+      ) {
+        list = (parsed as { cassettes: CassetteRecord[] }).cassettes;
+      }
+
+      if (!list) {
+        throw new Error('Expected a JSON array or a { cassettes: [...] } bundle.');
+      }
+
+      const res = await api.importCassettes({ cassettes: list });
+      await loadCassettes();
+      onNotify?.(
+        'success',
+        `Imported ${res.importedCount} cassettes`,
+        res.skippedCount > 0 ? `${res.skippedCount} skipped` : undefined,
+      );
+    } catch (err) {
+      onNotify?.('error', 'Failed to import cassettes', (err as Error).message);
+    } finally {
+      setImportingCassettes(false);
+    }
+  };
+
+  const handleCopyCacheKey = (cacheKey: string) => {
+    navigator.clipboard?.writeText(cacheKey);
+    setCopiedCacheKey(true);
+    setTimeout(() => setCopiedCacheKey(false), 1500);
+  };
+
   return (
     <div className="space-y-6">
       {/* Proxy Operating Modes */}
@@ -170,6 +278,59 @@ export function ChaosCassettesView({
               </button>
             );
           })}
+        </div>
+
+        {/* Strict Replay Mode Guard */}
+        <div
+          className={`rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3 transition-colors ${
+            strictReplay
+              ? 'border-cyan-500/40 bg-cyan-500/8'
+              : 'border-slate-800 bg-[#0c1018]'
+          }`}
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div
+              className={`mt-0.5 w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 ${
+                strictReplay
+                  ? 'bg-cyan-500/15 border-cyan-500/35 text-cyan-300'
+                  : 'bg-slate-900 border-slate-800 text-slate-400'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5" />
+            </div>
+            <div>
+              <div className="text-xs font-semibold text-white flex flex-wrap items-center gap-2">
+                <span>Strict Replay Mode (HTTP 404 on miss — zero accidental paid calls)</span>
+                <span
+                  className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                    strictReplay
+                      ? 'bg-cyan-500/15 border-cyan-500/35 text-cyan-200'
+                      : 'bg-slate-900 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  {strictReplay ? 'STRICT 404' : 'LIVE FALLBACK'}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                Guarantees deterministic offline test runs in Replay mode by returning HTTP 404 whenever no matching cassette exists in SQLite.
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={strictReplay}
+            aria-label="Toggle Strict Replay Mode"
+            onClick={() => void handleToggleStrictReplay()}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
+              strictReplay
+                ? 'bg-cyan-500 hover:bg-cyan-400 text-slate-950 border-cyan-400'
+                : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-700'
+            }`}
+          >
+            {strictReplay ? 'Strict Replay: ON' : 'Strict Replay: OFF'}
+          </button>
         </div>
       </div>
 
@@ -305,12 +466,38 @@ export function ChaosCassettesView({
 
       {/* Recorded Cassettes */}
       <div className="rounded-xl border border-slate-800 bg-[#0c1018] overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+        <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
           <div className="text-sm font-semibold text-white flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-cyan-400" />
             Recorded Cassette Cache ({cassettes.length})
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json"
+              onChange={(e) => void handleImportFileChange(e)}
+              className="hidden"
+              aria-label="Import cassettes JSON file"
+            />
+            <button
+              type="button"
+              disabled={importingCassettes}
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium text-cyan-200 bg-cyan-500/12 hover:bg-cyan-500/20 border border-cyan-500/30 disabled:opacity-50 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              {importingCassettes ? 'Importing...' : 'Import Cassettes (.json)'}
+            </button>
+            <button
+              type="button"
+              disabled={exportingCassettes}
+              onClick={() => void handleExportCassettes()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium text-slate-200 bg-slate-900 hover:bg-slate-800 border border-slate-700 disabled:opacity-50 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-cyan-400" />
+              {exportingCassettes ? 'Exporting...' : 'Export Cassettes (.json)'}
+            </button>
             <button
               type="button"
               onClick={() => void loadCassettes()}
@@ -383,21 +570,38 @@ export function ChaosCassettesView({
                       {formatRelativeTime(c.lastUsedAt)}
                     </td>
                     <td className="py-2.5 px-3 text-right">
-                      <button
-                        type="button"
-                        aria-label={`Delete cassette ${c.id}`}
-                        onClick={async () => {
-                          try {
-                            await api.deleteCassette(c.id);
-                            await loadCassettes();
-                          } catch (err) {
-                            onNotify?.('error', 'Failed to delete cassette', (err as Error).message);
-                          }
-                        }}
-                        className="p-1 rounded text-slate-500 hover:text-rose-300 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          aria-label={`Inspect cassette ${c.id}`}
+                          onClick={() => {
+                            setCopiedCacheKey(false);
+                            setInspectedCassette(c);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-slate-900 hover:bg-slate-800 text-cyan-300 border border-slate-800 cursor-pointer"
+                        >
+                          <Eye className="w-3 h-3" />
+                          Inspect
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Delete cassette ${c.id}`}
+                          onClick={async () => {
+                            try {
+                              await api.deleteCassette(c.id);
+                              if (inspectedCassette?.id === c.id) {
+                                setInspectedCassette(null);
+                              }
+                              await loadCassettes();
+                            } catch (err) {
+                              onNotify?.('error', 'Failed to delete cassette', (err as Error).message);
+                            }
+                          }}
+                          className="p-1 rounded text-slate-500 hover:text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -406,6 +610,157 @@ export function ChaosCassettesView({
           </div>
         )}
       </div>
+
+      {/* Cassette Inspector Modal */}
+      {inspectedCassette && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Inspect cassette ${inspectedCassette.id}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+          onClick={() => setInspectedCassette(null)}
+        >
+          <div
+            className="w-full max-w-3xl rounded-2xl border border-slate-800 bg-[#0b0f17] shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <ProviderBadge provider={inspectedCassette.provider} />
+                  <span className="font-mono text-sm font-semibold text-white">
+                    {inspectedCassette.model}
+                  </span>
+                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                    HTTP {inspectedCassette.httpStatus}
+                  </span>
+                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">
+                    {inspectedCassette.streamed ? 'SSE STREAM' : 'JSON'}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-slate-400 truncate">
+                  {inspectedCassette.endpoint} · {inspectedCassette.id}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close cassette inspector"
+                onClick={() => setInspectedCassette(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              {/* Full Cache Key */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    SHA-256 Cache Key
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyCacheKey(inspectedCassette.cacheKey)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[10px] text-cyan-300 cursor-pointer"
+                  >
+                    {copiedCacheKey ? (
+                      <Check className="w-3 h-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    {copiedCacheKey ? 'Copied' : 'Copy Key'}
+                  </button>
+                </div>
+                <div className="font-mono text-xs text-cyan-200 break-all select-all">
+                  {inspectedCassette.cacheKey}
+                </div>
+              </div>
+
+              {/* Metadata Grid */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono">
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                  <div className="text-[10px] text-slate-500 uppercase">Tokens (In / Out)</div>
+                  <div className="text-slate-100 mt-0.5">
+                    {formatTokens(inspectedCassette.inputTokens)} /{' '}
+                    {formatTokens(inspectedCassette.outputTokens)}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                  <div className="text-[10px] text-slate-500 uppercase">Replay Hits</div>
+                  <div className="text-emerald-300 font-semibold mt-0.5">
+                    {inspectedCassette.hitCount}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                  <div className="text-[10px] text-slate-500 uppercase">SSE Chunks</div>
+                  <div className="text-cyan-300 font-semibold mt-0.5">
+                    {inspectedCassette.sseChunks?.length ?? 0}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                  <div className="text-[10px] text-slate-500 uppercase">Last Used</div>
+                  <div className="text-slate-200 mt-0.5">
+                    {formatRelativeTime(inspectedCassette.lastUsedAt)}
+                  </div>
+                </div>
+              </div>
+
+              {/* Response Headers */}
+              <div className="rounded-xl border border-slate-800 bg-[#070b12] overflow-hidden">
+                <div className="px-3 py-2 border-b border-slate-800 bg-slate-900/60 flex items-center justify-between text-[11px]">
+                  <span className="font-semibold uppercase tracking-wider text-slate-300">
+                    Response Headers
+                  </span>
+                  <span className="font-mono text-slate-500">
+                    {Object.keys(inspectedCassette.responseHeaders ?? {}).length} header(s)
+                  </span>
+                </div>
+                {Object.keys(inspectedCassette.responseHeaders ?? {}).length === 0 ? (
+                  <div className="px-3 py-3 text-xs text-slate-500">
+                    No response headers recorded.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-800/60 max-h-44 overflow-y-auto font-mono text-[11px]">
+                    {Object.entries(inspectedCassette.responseHeaders ?? {}).map(([k, v]) => (
+                      <div key={k} className="px-3 py-1.5 flex items-start gap-3">
+                        <span className="text-sky-300 shrink-0">{k}:</span>
+                        <span className="text-slate-300 break-all">{v}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Response Body Tree */}
+              <JsonTreeViewer
+                title="Response Body"
+                data={inspectedCassette.responseBody ?? {}}
+              />
+
+              {/* SSE Chunks Preview (if streamed) */}
+              {inspectedCassette.sseChunks && inspectedCassette.sseChunks.length > 0 && (
+                <div className="rounded-xl border border-slate-800 bg-[#070b12] overflow-hidden">
+                  <div className="px-3 py-2 border-b border-slate-800 bg-slate-900/60 flex items-center justify-between text-[11px]">
+                    <span className="font-semibold uppercase tracking-wider text-slate-300">
+                      Captured SSE Chunks
+                    </span>
+                    <span className="font-mono text-cyan-300">
+                      {inspectedCassette.sseChunks.length} chunk(s)
+                    </span>
+                  </div>
+                  <pre className="p-3 font-mono text-[11px] text-slate-300 max-h-48 overflow-auto whitespace-pre-wrap break-all">
+                    {inspectedCassette.sseChunks.slice(0, 50).join('')}
+                    {inspectedCassette.sseChunks.length > 50
+                      ? `\n... (${inspectedCassette.sseChunks.length - 50} more chunks)`
+                      : ''}
+                  </pre>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -7,7 +7,12 @@ import {
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
-import type { DiagnosticSeverity, Provider, TraceStatus } from '../lib/types';
+import type {
+  BreakpointPhase,
+  DiagnosticSeverity,
+  Provider,
+  TraceStatus,
+} from '../lib/types';
 
 export function ProviderBadge({ provider }: { provider: Provider }) {
   const styles: Record<Provider, string> = {
@@ -16,6 +21,8 @@ export function ProviderBadge({ provider }: { provider: Provider }) {
     gemini: 'bg-sky-500/10 text-sky-300 border-sky-500/25',
     ollama: 'bg-violet-500/10 text-violet-300 border-violet-500/25',
     mcp: 'bg-fuchsia-500/10 text-fuchsia-300 border-fuchsia-500/25',
+    azure: 'bg-blue-500/15 text-blue-300 border-blue-500/35',
+    bedrock: 'bg-orange-500/15 text-orange-300 border-orange-500/35',
     custom: 'bg-slate-500/10 text-slate-300 border-slate-500/25',
   };
 
@@ -25,6 +32,8 @@ export function ProviderBadge({ provider }: { provider: Provider }) {
     gemini: 'Gemini',
     ollama: 'Ollama',
     mcp: 'MCP',
+    azure: 'Azure',
+    bedrock: 'Bedrock',
     custom: 'Custom',
   };
 
@@ -33,6 +42,32 @@ export function ProviderBadge({ provider }: { provider: Provider }) {
       className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium border ${styles[provider] ?? styles.custom}`}
     >
       {labels[provider] ?? provider}
+    </span>
+  );
+}
+
+export function BreakpointPhaseBadge({
+  phase = 'request',
+  compact = false,
+}: {
+  phase?: BreakpointPhase;
+  compact?: boolean;
+}) {
+  const styles: Record<BreakpointPhase, string> = {
+    request: 'bg-rose-500/15 text-rose-200 border-rose-500/35',
+    response: 'bg-violet-500/15 text-violet-200 border-violet-500/35',
+    both: 'bg-cyan-500/15 text-cyan-200 border-cyan-500/35',
+  };
+
+  const labels: Record<BreakpointPhase, string> = compact
+    ? { request: 'REQ', response: 'RES', both: 'REQ+RES' }
+    : { request: 'REQUEST', response: 'RESPONSE', both: 'REQ + RES' };
+
+  return (
+    <span
+      className={`inline-flex items-center px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold tracking-wide border ${styles[phase] ?? styles.request}`}
+    >
+      {labels[phase] ?? labels.request}
     </span>
   );
 }

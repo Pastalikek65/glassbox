@@ -341,6 +341,8 @@ export function TracesView({
             <option value="openai">OpenAI</option>
             <option value="anthropic">Anthropic</option>
             <option value="gemini">Gemini</option>
+            <option value="azure">Azure</option>
+            <option value="bedrock">Bedrock</option>
             <option value="ollama">Ollama</option>
             <option value="mcp">MCP</option>
             <option value="custom">Custom / OTel</option>

@@ -139,6 +139,75 @@ function buildGeminiBody(trace: TraceRecord): Record<string, unknown> {
   };
 }
 
+function buildBedrockBody(trace: TraceRecord): Record<string, unknown> {
+  const messages: Array<Record<string, unknown>> = [];
+  for (const m of trace.messages) {
+    if (m.role === 'system') continue;
+    if (m.role === 'tool') {
+      messages.push({
+        role: 'user',
+        content: [
+          {
+            toolResult: {
+              toolUseId: m.toolCallId || 'tool_call_1',
+              content: [{ text: m.content }],
+            },
+          },
+        ],
+      });
+    } else if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      const blocks: Array<Record<string, unknown>> = [];
+      if (m.content) blocks.push({ text: m.content });
+      for (const tc of m.toolCalls) {
+        let parsedInput: unknown = {};
+        try {
+          parsedInput = tc.parsedArguments ?? JSON.parse(tc.arguments || '{}');
+        } catch {
+          parsedInput = { raw: tc.arguments };
+        }
+        blocks.push({
+          toolUse: {
+            toolUseId: tc.id,
+            name: tc.name,
+            input: parsedInput,
+          },
+        });
+      }
+      messages.push({ role: 'assistant', content: blocks });
+    } else {
+      messages.push({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: [{ text: m.content || '' }],
+      });
+    }
+  }
+  if (messages.length === 0) {
+    messages.push({ role: 'user', content: [{ text: 'Hello from Glassbox!' }] });
+  }
+  return {
+    ...(trace.systemPrompt ? { system: [{ text: trace.systemPrompt }] } : {}),
+    messages,
+    ...(trace.temperature !== null
+      ? { inferenceConfig: { temperature: trace.temperature } }
+      : {}),
+    ...(trace.tools.length > 0
+      ? {
+          toolConfig: {
+            tools: trace.tools.map((t) => ({
+              toolSpec: {
+                name: t.name,
+                ...(t.description ? { description: t.description } : {}),
+                inputSchema: {
+                  json: t.parameters ?? { type: 'object', properties: {} },
+                },
+              },
+            })),
+          },
+        }
+      : {}),
+  };
+}
+
 export function generateTraceSnippet(
   trace: TraceRecord,
   lang: SnippetLang,
@@ -173,6 +242,22 @@ export function generateTraceSnippet(
         : `/v1beta/models/${encodeURIComponent(trace.model)}:generateContent`;
       authHeader = 'x-goog-api-key: $GEMINI_API_KEY';
       body = buildGeminiBody(trace);
+    } else if (trace.provider === 'azure') {
+      endpoint = trace.endpoint.startsWith('/openai/deployments/')
+        ? trace.endpoint
+        : `/openai/deployments/${encodeURIComponent(trace.model)}/chat/completions?api-version=2024-10-21`;
+      authHeader = 'api-key: $AZURE_OPENAI_API_KEY';
+      body = {
+        ...(trace.temperature !== null ? { temperature: trace.temperature } : {}),
+        messages: openaiMessages,
+        ...(openaiTools.length > 0 ? { tools: openaiTools } : {}),
+      };
+    } else if (trace.provider === 'bedrock') {
+      endpoint = trace.endpoint.startsWith('/model/')
+        ? trace.endpoint
+        : `/model/${encodeURIComponent(trace.model)}/converse`;
+      authHeader = 'Authorization: Bearer $AWS_BEARER_TOKEN_BEDROCK';
+      body = buildBedrockBody(trace);
     } else if (trace.provider === 'mcp') {
       endpoint = trace.endpoint.startsWith('/mcp') && trace.endpoint !== '/mcp/stdio'
         ? trace.endpoint

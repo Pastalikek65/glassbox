@@ -4,6 +4,8 @@ import {
   Ban,
   Bug,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   PauseCircle,
   Play,
   Plus,
@@ -14,12 +16,14 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import type {
+  BreakpointPhase,
+  BreakpointResolution,
   BreakpointRule,
   GlassboxSettings,
   PendingBreakpoint,
   Provider,
 } from '../lib/types';
-import { ProviderBadge } from './Badges';
+import { BreakpointPhaseBadge, ProviderBadge } from './Badges';
 
 interface BreakpointsViewProps {
   settings: GlassboxSettings;
@@ -31,6 +35,7 @@ interface BreakpointsViewProps {
 
 interface PendingDraft {
   bodyDraft: string;
+  modifiedStatusCode: string;
   mockDraft: string;
   mockStatusCode: number;
 }
@@ -76,6 +81,18 @@ function buildProviderMockTemplate(pending: PendingBreakpoint): unknown {
       eval_count: 14,
     };
   }
+  if (pending.provider === 'bedrock') {
+    return {
+      output: {
+        message: {
+          role: 'assistant',
+          content: [{ text }],
+        },
+      },
+      stopReason: 'end_turn',
+      usage: { inputTokens: 24, outputTokens: 14, totalTokens: 38 },
+    };
+  }
   if (pending.provider === 'mcp') {
     const reqObj =
       pending.requestBody && typeof pending.requestBody === 'object'
@@ -105,8 +122,10 @@ function buildProviderMockTemplate(pending: PendingBreakpoint): unknown {
 }
 
 function buildInitialDraft(p: PendingBreakpoint): PendingDraft {
+  const isResponse = p.phase === 'response';
   return {
-    bodyDraft: JSON.stringify(p.requestBody ?? {}, null, 2),
+    bodyDraft: JSON.stringify((isResponse ? p.responseBody : p.requestBody) ?? {}, null, 2),
+    modifiedStatusCode: String(p.responseStatusCode ?? 200),
     mockDraft: JSON.stringify(buildProviderMockTemplate(p), null, 2),
     mockStatusCode: 200,
   };
@@ -129,6 +148,7 @@ export function BreakpointsView({
 
   // New Rule Form
   const [ruleName, setRuleName] = useState('');
+  const [rulePhase, setRulePhase] = useState<BreakpointPhase>('request');
   const [ruleProvider, setRuleProvider] = useState<Provider | 'all'>('all');
   const [modelContains, setModelContains] = useState('');
   const [agentContains, setAgentContains] = useState('');
@@ -140,6 +160,7 @@ export function BreakpointsView({
   );
   const [draftsById, setDraftsById] = useState<Record<string, PendingDraft>>({});
   const [mockMode, setMockMode] = useState(false);
+  const [showRequestContext, setShowRequestContext] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [resolving, setResolving] = useState(false);
   const [nowMs, setNowMs] = useState(Date.now());
@@ -205,6 +226,11 @@ export function BreakpointsView({
   const activeDraft: PendingDraft | null = activePending
     ? draftsById[activePending.id] ?? buildInitialDraft(activePending)
     : null;
+  const isResponsePhase = activePending?.phase === 'response';
+
+  useEffect(() => {
+    setShowRequestContext(false);
+  }, [activePending?.id]);
 
   const updateActiveDraft = (patch: Partial<PendingDraft>) => {
     if (!activePending || !activeDraft) return;
@@ -257,6 +283,11 @@ export function BreakpointsView({
         mockDraft: JSON.stringify(buildProviderMockTemplate(activePending), null, 2),
         mockStatusCode: 200,
       });
+    } else if (activePending.phase === 'response') {
+      updateActiveDraft({
+        bodyDraft: JSON.stringify(activePending.responseBody ?? {}, null, 2),
+        modifiedStatusCode: String(activePending.responseStatusCode ?? 200),
+      });
     } else {
       updateActiveDraft({
         bodyDraft: JSON.stringify(activePending.requestBody ?? {}, null, 2),
@@ -271,6 +302,7 @@ export function BreakpointsView({
       id: `bp_rule_${Date.now().toString(36)}`,
       name: ruleName.trim(),
       enabled: true,
+      phase: rulePhase,
       provider: ruleProvider,
       modelContains: modelContains.trim(),
       agentContains: agentContains.trim(),
@@ -285,6 +317,7 @@ export function BreakpointsView({
         },
       });
       setRuleName('');
+      setRulePhase('request');
       setModelContains('');
       setAgentContains('');
       setToolNameContains('');
@@ -326,16 +359,37 @@ export function BreakpointsView({
     setResolving(true);
     try {
       if (action === 'resume') {
+        const isResponse = activePending.phase === 'response';
         let modifiedBody: unknown;
         try {
           modifiedBody = JSON.parse(activeDraft.bodyDraft);
         } catch (err) {
-          setActionError(`Invalid Request JSON: ${(err as Error).message}`);
+          setActionError(
+            `Invalid ${isResponse ? 'Response' : 'Request'} JSON: ${(err as Error).message}`,
+          );
           setMockMode(false);
           return;
         }
-        await api.resolveBreakpoint(activePending.id, { action: 'resume', modifiedBody });
-        onNotify('success', 'Request resumed & forwarded upstream', activePending.traceId);
+        const statusCode = Math.max(
+          100,
+          Math.min(
+            599,
+            Math.round(
+              Number(activeDraft.modifiedStatusCode) || activePending.responseStatusCode || 200,
+            ),
+          ),
+        );
+        const resolution: BreakpointResolution = isResponse
+          ? { action: 'resume', modifiedBody, modifiedStatusCode: statusCode }
+          : { action: 'resume', modifiedBody };
+        await api.resolveBreakpoint(activePending.id, resolution);
+        onNotify(
+          'success',
+          isResponse
+            ? `Modified response delivered (HTTP ${statusCode})`
+            : 'Request resumed & forwarded upstream',
+          activePending.traceId,
+        );
       } else if (action === 'mock') {
         let mockBody: unknown;
         try {
@@ -384,7 +438,7 @@ export function BreakpointsView({
             Interactive In-Flight Breakpoints
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Pause live LLM requests before they hit upstream providers, mutate prompts/model/tool args on the fly, inject provider-formatted mock responses, or abort.
+            Pause live LLM requests before upstream dispatch or intercept inbound responses before client delivery — mutate payloads, status codes, inject mocks, or abort.
           </p>
         </div>
 
@@ -436,7 +490,7 @@ export function BreakpointsView({
                 pending.length > 0 ? 'text-rose-400 animate-pulse' : 'text-slate-500'
               }`}
             />
-            Paused In-Flight Requests ({pending.length})
+            Paused In-Flight Intercepts ({pending.length})
           </div>
           {pending.length > 0 && (
             <span className="text-[11px] font-mono text-rose-300">
@@ -464,6 +518,7 @@ export function BreakpointsView({
                   Math.ceil((new Date(p.expiresAt).getTime() - nowMs) / 1000),
                 );
                 const selected = p.id === activePending?.id;
+                const pIsResponse = p.phase === 'response';
                 return (
                   <button
                     key={p.id}
@@ -471,14 +526,24 @@ export function BreakpointsView({
                     onClick={() => setSelectedPendingId(p.id)}
                     className={`w-full text-left rounded-xl border p-3 space-y-1.5 cursor-pointer ${
                       selected
-                        ? 'bg-rose-500/12 border-rose-500/40'
+                        ? pIsResponse
+                          ? 'bg-violet-500/12 border-violet-500/45'
+                          : 'bg-rose-500/12 border-rose-500/40'
                         : 'bg-slate-950/70 border-slate-800 hover:border-slate-700'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <ProviderBadge provider={p.provider} />
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <BreakpointPhaseBadge phase={p.phase ?? 'request'} />
+                        {pIsResponse && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/12 border border-cyan-500/35 text-cyan-200">
+                            HTTP {p.responseStatusCode ?? 200}
+                          </span>
+                        )}
+                        <ProviderBadge provider={p.provider} />
+                      </div>
                       <span
-                        className={`font-mono text-[10px] ${
+                        className={`font-mono text-[10px] shrink-0 ${
                           remainSec <= 15 ? 'text-rose-400 font-bold' : 'text-rose-300'
                         }`}
                       >
@@ -497,10 +562,24 @@ export function BreakpointsView({
             </div>
 
             {activePending && activeDraft && (
-              <div className="lg:col-span-8 rounded-xl border border-rose-500/30 bg-[#080c14] p-4 space-y-3">
+              <div
+                className={`lg:col-span-8 rounded-xl border bg-[#080c14] p-4 space-y-3 ${
+                  isResponsePhase ? 'border-violet-500/35' : 'border-rose-500/30'
+                }`}
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs flex items-center gap-2 flex-wrap">
-                    <span className="font-mono text-rose-300 font-semibold">
+                    <BreakpointPhaseBadge phase={activePending.phase ?? 'request'} />
+                    {isResponsePhase && (
+                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/12 border border-cyan-500/35 text-cyan-200 font-semibold">
+                        HTTP {activePending.responseStatusCode ?? 200}
+                      </span>
+                    )}
+                    <span
+                      className={`font-mono font-semibold ${
+                        isResponsePhase ? 'text-violet-300' : 'text-rose-300'
+                      }`}
+                    >
                       {activePending.method} {activePending.endpoint}
                     </span>
                     <span className="text-slate-500 font-mono">({activePending.traceId})</span>
@@ -516,7 +595,7 @@ export function BreakpointsView({
                           : 'bg-slate-900 text-slate-400 border border-slate-800'
                       }`}
                     >
-                      Edit Request JSON
+                      {isResponsePhase ? 'Edit Response JSON' : 'Edit Request JSON'}
                     </button>
                     <button
                       type="button"
@@ -532,9 +611,38 @@ export function BreakpointsView({
                   </div>
                 </div>
 
+                {/* Collapsible Read-Only Request Context for Response Breakpoints */}
+                {isResponsePhase && (
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 overflow-hidden">
+                    <button
+                      type="button"
+                      aria-expanded={showRequestContext}
+                      onClick={() => setShowRequestContext((prev) => !prev)}
+                      className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-[11px] text-slate-300 hover:bg-slate-900/60 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1.5 font-medium">
+                        {showRequestContext ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-cyan-400" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                        )}
+                        Request Context (Read-Only)
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-500">
+                        {activePending.agentName} · {activePending.model}
+                      </span>
+                    </button>
+                    {showRequestContext && (
+                      <pre className="p-3 border-t border-slate-800 bg-[#05080f] font-mono text-[11px] text-slate-300 max-h-48 overflow-auto whitespace-pre-wrap break-words">
+                        {JSON.stringify(activePending.requestBody ?? {}, null, 2)}
+                      </pre>
+                    )}
+                  </div>
+                )}
+
                 {/* Live Validation & Editor Toolbar */}
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {liveJsonCheck.valid ? (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-mono">
                         <CheckCircle2 className="w-3 h-3" />
@@ -545,6 +653,54 @@ export function BreakpointsView({
                         <AlertCircle className="w-3 h-3" />
                         Syntax Error
                       </span>
+                    )}
+
+                    {!mockMode && isResponsePhase && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <label
+                          htmlFor="bp-modified-status"
+                          className="text-slate-400"
+                        >
+                          HTTP Status:
+                        </label>
+                        <input
+                          id="bp-modified-status"
+                          type="number"
+                          min={100}
+                          max={599}
+                          aria-label="Modified response HTTP status code"
+                          value={activeDraft.modifiedStatusCode}
+                          onChange={(e) =>
+                            updateActiveDraft({
+                              modifiedStatusCode: e.target.value,
+                            })
+                          }
+                          onBlur={() => {
+                            const parsed = Number(activeDraft.modifiedStatusCode);
+                            const clamped = Number.isFinite(parsed) && parsed > 0
+                              ? Math.max(100, Math.min(599, Math.round(parsed)))
+                              : activePending.responseStatusCode ?? 200;
+                            updateActiveDraft({ modifiedStatusCode: String(clamped) });
+                          }}
+                          className="w-20 px-2 py-0.5 rounded bg-slate-950 border border-slate-800 font-mono text-cyan-200 focus:outline-none focus:border-cyan-500/50"
+                        />
+                        <div className="flex items-center gap-1">
+                          {[200, 400, 429, 500, 503].map((code) => (
+                            <button
+                              key={code}
+                              type="button"
+                              onClick={() => updateActiveDraft({ modifiedStatusCode: String(code) })}
+                              className={`px-1.5 py-0.5 rounded font-mono text-[10px] border cursor-pointer ${
+                                Number(activeDraft.modifiedStatusCode) === code
+                                  ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-200'
+                                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {code}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     )}
 
                     {mockMode && (
@@ -597,7 +753,13 @@ export function BreakpointsView({
                 <textarea
                   rows={12}
                   spellCheck={false}
-                  aria-label={mockMode ? 'Mock response JSON' : 'Request payload JSON'}
+                  aria-label={
+                    mockMode
+                      ? 'Mock response JSON'
+                      : isResponsePhase
+                        ? 'Response payload JSON'
+                        : 'Request payload JSON'
+                  }
                   value={mockMode ? activeDraft.mockDraft : activeDraft.bodyDraft}
                   onChange={(e) =>
                     updateActiveDraft(
@@ -641,7 +803,7 @@ export function BreakpointsView({
                     }`}
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
-                    Resume & Forward Upstream
+                    {isResponsePhase ? 'Deliver Modified Response' : 'Resume & Forward Upstream'}
                   </button>
                 </div>
               </div>
@@ -666,7 +828,7 @@ export function BreakpointsView({
                   className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 flex items-center justify-between gap-3 text-xs"
                 >
                   <div className="space-y-1 min-w-0">
-                    <div className="font-medium text-slate-100 flex items-center gap-2">
+                    <div className="font-medium text-slate-100 flex flex-wrap items-center gap-2">
                       <input
                         type="checkbox"
                         checked={r.enabled}
@@ -677,6 +839,7 @@ export function BreakpointsView({
                       <span className={r.enabled ? 'text-white' : 'text-slate-500 line-through'}>
                         {r.name}
                       </span>
+                      <BreakpointPhaseBadge phase={r.phase ?? 'request'} compact />
                     </div>
                     <div className="flex flex-wrap gap-1.5 pl-5 font-mono text-[10px] text-slate-400">
                       <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800">
@@ -732,6 +895,21 @@ export function BreakpointsView({
                 className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-200"
               />
             </div>
+            <div>
+              <label htmlFor="bp-rule-phase" className="block text-slate-400 mb-1">
+                Phase
+              </label>
+              <select
+                id="bp-rule-phase"
+                value={rulePhase}
+                onChange={(e) => setRulePhase(e.target.value as BreakpointPhase)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-200"
+              >
+                <option value="request">Request (Outbound)</option>
+                <option value="response">Response (Inbound)</option>
+                <option value="both">Both (Request + Response)</option>
+              </select>
+            </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="block text-slate-400 mb-1">Provider</label>
@@ -744,6 +922,8 @@ export function BreakpointsView({
                   <option value="openai">OpenAI</option>
                   <option value="anthropic">Anthropic</option>
                   <option value="gemini">Gemini</option>
+                  <option value="azure">Azure</option>
+                  <option value="bedrock">Bedrock</option>
                   <option value="ollama">Ollama</option>
                   <option value="mcp">MCP</option>
                 </select>

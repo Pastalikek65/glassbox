@@ -205,7 +205,10 @@ export function SettingsModal({
     setTimeout(() => setSavedNotice(null), 2200);
   };
 
-  const handleExport = async (fmt: 'jsonl' | 'otlp' | 'html', filename: string) => {
+  const handleExport = async (
+    fmt: 'jsonl' | 'otlp' | 'html' | 'har' | 'markdown',
+    filename: string,
+  ) => {
     setExportingFmt(fmt);
     try {
       await downloadAuthorizedFile(`/api/export?format=${fmt}`, filename);
@@ -436,6 +439,8 @@ export function SettingsModal({
                   ['jsonl', 'Download JSONL', 'glassbox-traces.jsonl'],
                   ['otlp', 'Download OpenTelemetry OTLP', 'glassbox-traces-otlp.json'],
                   ['html', 'Download Standalone HTML Report', 'glassbox-report.html'],
+                  ['har', 'Export HAR 1.2 (.har)', 'glassbox-traces.har'],
+                  ['markdown', 'Export Markdown (.md)', 'glassbox-traces.md'],
                 ] as const
               ).map(([fmt, label, filename]) => (
                 <button
@@ -527,15 +532,26 @@ export function SettingsModal({
               Upstream Provider Endpoints
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              {(['openai', 'anthropic', 'gemini', 'ollama', 'mcp'] as const).map((key) => (
+              {(
+                [
+                  ['openai', 'OpenAI', 'https://api.openai.com'],
+                  ['anthropic', 'Anthropic', 'https://api.anthropic.com'],
+                  ['gemini', 'Gemini', 'https://generativelanguage.googleapis.com'],
+                  ['azure', 'Azure OpenAI', 'https://<resource>.openai.azure.com'],
+                  ['bedrock', 'AWS Bedrock', 'https://bedrock-runtime.us-east-1.amazonaws.com'],
+                  ['ollama', 'Ollama', 'http://127.0.0.1:11434'],
+                  ['mcp', 'MCP HTTP', 'http://127.0.0.1:8080/mcp'],
+                ] as const
+              ).map(([key, label, placeholder]) => (
                 <div key={key}>
-                  <label className="block text-slate-400 uppercase mb-1">{key}</label>
+                  <label className="block text-slate-400 uppercase mb-1">{label}</label>
                   <input
                     value={upstreams[key] ?? ''}
+                    placeholder={placeholder}
                     onChange={(e) =>
                       setUpstreams({ ...upstreams, [key]: e.target.value })
                     }
-                    className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200 placeholder:text-slate-600"
                   />
                 </div>
               ))}

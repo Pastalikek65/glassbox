@@ -502,7 +502,16 @@ export function App() {
       try {
         const bp = JSON.parse((ev as MessageEvent).data) as PendingBreakpoint;
         setPendingBreakpoints((prev) => [bp, ...prev.filter((p) => p.id !== bp.id)]);
-        notifyRef.current('warn', `Breakpoint Hit: ${bp.ruleName}`, `${bp.agentName} · ${bp.model}`);
+        const phaseLabel = bp.phase === 'response' ? 'RESPONSE' : 'REQUEST';
+        const statusPart =
+          bp.phase === 'response' && bp.responseStatusCode
+            ? ` · HTTP ${bp.responseStatusCode}`
+            : '';
+        notifyRef.current(
+          'warn',
+          `Breakpoint Hit [${phaseLabel}]: ${bp.ruleName}`,
+          `${bp.agentName} · ${bp.model}${statusPart}`,
+        );
       } catch {
         fetchPendingBreakpointsRef.current();
       }

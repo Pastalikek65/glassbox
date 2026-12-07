@@ -19,7 +19,20 @@ const PROVIDER_COLORS: Record<Provider, string> = {
   gemini: '#38bdf8',
   ollama: '#8b5cf6',
   mcp: '#e879f9',
+  azure: '#3b82f6',
+  bedrock: '#f97316',
   custom: '#94a3b8',
+};
+
+const PROVIDER_LABELS: Record<Provider, string> = {
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  gemini: 'Gemini',
+  ollama: 'Ollama',
+  mcp: 'MCP',
+  azure: 'Azure',
+  bedrock: 'Bedrock',
+  custom: 'Custom',
 };
 
 export function AnalyticsView({
@@ -162,30 +175,20 @@ export function AnalyticsView({
             {donutSegments.length === 0 ? (
               <div className="text-xs text-slate-500">No provider traffic yet.</div>
             ) : (
-              donutSegments.map((s) => {
-                const displayProvider: Record<string, string> = {
-                  openai: 'OpenAI',
-                  anthropic: 'Anthropic',
-                  gemini: 'Gemini',
-                  ollama: 'Ollama',
-                  mcp: 'MCP',
-                  custom: 'Custom',
-                };
-                return (
-                  <div key={s.provider} className="flex items-center justify-between text-xs">
-                    <span className="flex items-center gap-1.5 text-slate-300">
-                      <span
-                        className="w-2 h-2 rounded-full"
-                        style={{ backgroundColor: s.color }}
-                      />
-                      {displayProvider[s.provider] ?? s.provider}
-                    </span>
-                    <span className="font-mono text-slate-400">
-                      {s.count} ({s.pct}%)
-                    </span>
-                  </div>
-                );
-              })
+              donutSegments.map((s) => (
+                <div key={s.provider} className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-1.5 text-slate-300">
+                    <span
+                      className="w-2 h-2 rounded-full"
+                      style={{ backgroundColor: s.color }}
+                    />
+                    {PROVIDER_LABELS[s.provider] ?? s.provider}
+                  </span>
+                  <span className="font-mono text-slate-400">
+                    {s.count} ({s.pct}%)
+                  </span>
+                </div>
+              ))
             )}
           </div>
         </div>

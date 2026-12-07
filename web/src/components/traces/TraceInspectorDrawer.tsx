@@ -39,6 +39,8 @@ interface TraceInspectorDrawerProps {
 
 type InspectorTab = 'conversation' | 'xray' | 'json' | 'snippets';
 
+const CACHE_CONTROL_SNIPPET = 'cache_control: { "type": "ephemeral" }';
+
 export function TraceInspectorDrawer({
   trace,
   loading,
@@ -54,6 +56,7 @@ export function TraceInspectorDrawer({
   const [showThinking, setShowThinking] = useState(true);
   const [snippetLang, setSnippetLang] = useState<SnippetLang>('curl');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [copiedCacheControl, setCopiedCacheControl] = useState(false);
   const [expandedToolIdx, setExpandedToolIdx] = useState<number | null>(null);
 
   const [notesDraft, setNotesDraft] = useState('');
@@ -178,7 +181,21 @@ export function TraceInspectorDrawer({
     setTimeout(() => setCopiedSnippet(false), 1600);
   };
 
+  const handleCopyCacheControl = () => {
+    navigator.clipboard?.writeText(CACHE_CONTROL_SNIPPET);
+    setCopiedCacheControl(true);
+    onNotify('info', 'Copied cache_control snippet');
+    setTimeout(() => setCopiedCacheControl(false), 1600);
+  };
+
   const cacheBreakWarning = trace?.warnings.find((w) => w.code === 'CACHE_PREFIX_BROKEN');
+  const cacheControlWarnings =
+    trace?.warnings.filter(
+      (w) => w.code === 'CACHE_CONTROL_MISSED' || w.code === 'CACHE_CONTROL_INVALID',
+    ) ?? [];
+  const cacheReadTokens = trace?.cachedTokens ?? 0;
+  const cacheWriteTokens = trace?.cacheCreationTokens ?? 0;
+  const hasPromptCacheTokens = cacheReadTokens > 0 || cacheWriteTokens > 0;
 
   return (
     <div
@@ -295,6 +312,26 @@ export function TraceInspectorDrawer({
                 <div className="text-slate-200">
                   {formatTokens(trace.inputTokens)} / {formatTokens(trace.outputTokens)}
                 </div>
+                {hasPromptCacheTokens && (
+                  <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[10px]">
+                    {cacheReadTokens > 0 && (
+                      <span
+                        title={`Prompt cache read tokens: ${cacheReadTokens.toLocaleString()}`}
+                        className="text-cyan-300"
+                      >
+                        Read {formatTokens(cacheReadTokens)}
+                      </span>
+                    )}
+                    {cacheWriteTokens > 0 && (
+                      <span
+                        title={`Prompt cache write tokens (cache_creation_input_tokens): ${cacheWriteTokens.toLocaleString()}`}
+                        className="text-amber-300"
+                      >
+                        Write {formatTokens(cacheWriteTokens)}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
               <div>
                 <div className="text-[10px] text-slate-500 uppercase">Latency</div>
@@ -363,6 +400,68 @@ export function TraceInspectorDrawer({
                   <div className="text-[11px] text-amber-300/80">
                     Fix: {cacheBreakWarning.recommendation}
                   </div>
+                </div>
+              )}
+
+              {cacheControlWarnings.length > 0 && tab === 'conversation' && (
+                <div className="space-y-2">
+                  {cacheControlWarnings.map((w, idx) => {
+                    const isInvalid = w.code === 'CACHE_CONTROL_INVALID' || w.severity === 'critical';
+                    return (
+                      <div
+                        key={`${w.code}-${idx}`}
+                        className={`rounded-xl border p-3 text-xs space-y-2 ${
+                          isInvalid
+                            ? 'border-rose-500/40 bg-rose-500/10'
+                            : 'border-amber-500/35 bg-amber-500/10'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div
+                            className={`font-semibold flex items-center gap-1.5 ${
+                              isInvalid ? 'text-rose-200' : 'text-amber-200'
+                            }`}
+                          >
+                            <AlertTriangle
+                              className={`w-3.5 h-3.5 ${
+                                isInvalid ? 'text-rose-400' : 'text-amber-400'
+                              }`}
+                            />
+                            {w.title}
+                          </div>
+                          <span
+                            className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                              isInvalid
+                                ? 'bg-rose-500/15 border-rose-500/35 text-rose-200'
+                                : 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                            }`}
+                          >
+                            {w.code}
+                          </span>
+                        </div>
+                        <div className={isInvalid ? 'text-rose-100/90' : 'text-amber-100/85'}>
+                          {w.detail}
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-black/35 border border-slate-800/80 px-2.5 py-1.5">
+                          <code className="font-mono text-[11px] text-cyan-200">
+                            {CACHE_CONTROL_SNIPPET}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={handleCopyCacheControl}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-cyan-200 cursor-pointer shrink-0"
+                          >
+                            {copiedCacheControl ? (
+                              <Check className="w-3 h-3 text-emerald-400" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            {copiedCacheControl ? 'Copied' : 'Copy snippet'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 
@@ -622,6 +721,26 @@ export function TraceInspectorDrawer({
                         </>
                       );
                     })()}
+
+                    {hasPromptCacheTokens && (
+                      <div className="pt-2 border-t border-slate-800/80 grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                        <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-cyan-950/25 border border-cyan-500/25">
+                          <span className="text-cyan-200">Prompt Cache Read</span>
+                          <span className="font-mono font-semibold text-cyan-300">
+                            {cacheReadTokens.toLocaleString()} tok
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-amber-950/25 border border-amber-500/25">
+                          <span className="text-amber-200">
+                            Prompt Cache Write
+                            {trace.provider === 'anthropic' ? ' (1.25×)' : ''}
+                          </span>
+                          <span className="font-mono font-semibold text-amber-300">
+                            {cacheWriteTokens.toLocaleString()} tok
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Tool Schema Definitions */}
@@ -700,21 +819,56 @@ export function TraceInspectorDrawer({
                         No context bloat, cache-busting, or tool-loop anomalies detected on this turn.
                       </div>
                     ) : (
-                      trace.warnings.map((w, idx) => (
-                        <div
-                          key={idx}
-                          className="rounded-xl border border-slate-800 bg-[#0c111b] p-3.5 space-y-1.5 text-xs"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-white">{w.title}</span>
-                            <SeverityBadge severity={w.severity} count={1} />
+                      trace.warnings.map((w, idx) => {
+                        const isCacheControl =
+                          w.code === 'CACHE_CONTROL_MISSED' || w.code === 'CACHE_CONTROL_INVALID';
+                        const isCacheInvalid = w.code === 'CACHE_CONTROL_INVALID';
+                        return (
+                          <div
+                            key={idx}
+                            className={`rounded-xl border bg-[#0c111b] p-3.5 space-y-2 text-xs ${
+                              isCacheInvalid
+                                ? 'border-rose-500/35'
+                                : w.code === 'CACHE_CONTROL_MISSED'
+                                  ? 'border-amber-500/35'
+                                  : 'border-slate-800'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-semibold text-white">{w.title}</span>
+                                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400">
+                                  {w.code}
+                                </span>
+                              </div>
+                              <SeverityBadge severity={w.severity} count={1} />
+                            </div>
+                            <div className="text-slate-300">{w.detail}</div>
+                            <div className="text-[11px] text-cyan-300/90 bg-cyan-500/5 border border-cyan-500/20 rounded-lg px-2.5 py-1.5">
+                              Recommendation: {w.recommendation}
+                            </div>
+                            {isCacheControl && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5">
+                                <code className="font-mono text-[11px] text-cyan-200">
+                                  {CACHE_CONTROL_SNIPPET}
+                                </code>
+                                <button
+                                  type="button"
+                                  onClick={handleCopyCacheControl}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-cyan-200 cursor-pointer shrink-0"
+                                >
+                                  {copiedCacheControl ? (
+                                    <Check className="w-3 h-3 text-emerald-400" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                  {copiedCacheControl ? 'Copied' : 'Copy snippet'}
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          <div className="text-slate-300">{w.detail}</div>
-                          <div className="text-[11px] text-cyan-300/90 bg-cyan-500/5 border border-cyan-500/20 rounded-lg px-2.5 py-1.5">
-                            Recommendation: {w.recommendation}
-                          </div>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </div>

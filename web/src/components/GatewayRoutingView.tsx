@@ -538,6 +538,8 @@ export function GatewayRoutingView({
               <option value="openai">openai</option>
               <option value="anthropic">anthropic</option>
               <option value="gemini">gemini</option>
+              <option value="azure">azure</option>
+              <option value="bedrock">bedrock</option>
               <option value="ollama">ollama</option>
             </select>
           </div>
