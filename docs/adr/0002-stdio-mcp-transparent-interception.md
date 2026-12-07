@@ -6,50 +6,48 @@
 
 ## Context
 
-Most production Model Context Protocol (MCP) servers used by Claude Desktop, Cursor, Windsurf, and local coding agents communicate over **stdio** rather than HTTP. The MCP host spawns the server binary as a child process and exchanges newline-delimited JSON-RPC 2.0 frames over `stdin` and `stdout`.
+Most production Model Context Protocol (MCP) servers used by Claude Desktop, Cursor, Windsurf, and local coding agents communicate over **stdio** rather than HTTP. The MCP host spawns the server binary as a child process and exchanges newline-delimited JSON-RPC 2.0 frames over `stdin` and `stdout`, including both client→server requests (`tools/list`, `tools/call`, `resources/read`) and server→client requests (such as `sampling/createMessage` and `roots/list`), notifications, and JSON-RPC batch arrays.
 
 Intercepting stdio MCP traffic is notoriously fragile:
-1. **A single stray log line written to `stdout`** (such as a banner, debug print, or warning) corrupts the JSON-RPC framing and immediately crashes the MCP host connection.
-2. **Blocking on telemetry ingestion** slows down fast local tool calls (`tools/list`, `tools/call`, `resources/read`) or breaks the MCP server completely if the observability server is stopped or unreachable.
-3. **Windows process spawning quirks:** Invoking `npx`, `uvx`, `.cmd`, or `.bat` launchers with `shell: false` throws `ENOENT` on Windows, while blindly enabling `shell: true` on all commands introduces argument-escaping bugs.
+1. **A single stray log line or altered byte on `stdout`** corrupts the JSON-RPC framing and immediately crashes the MCP host connection.
+2. **Blocking on telemetry ingestion** slows down fast local tool calls or breaks the MCP server completely if the observability server is stopped or unreachable.
+3. **Windows process spawning quirks:** Invoking `.cmd`, `.bat`, or npm/uvx shims with `shell: false` throws `ENOENT` on Windows, while blindly enabling `shell: true` introduces argument-escaping bugs and Node `DEP0190` deprecation warnings.
 
 ## Decision
 
-`glassbox mcp-wrap -- <mcp-cmd...>` acts as a **zero-pollution, observe-only stdio relay** implemented in `src/cli/mcp-wrap.ts`:
+`glassbox mcp-wrap -- <mcp-cmd...>` acts as a **verbatim-byte, bidirectional, observe-only stdio relay** implemented in `src/cli/mcp-wrap.ts`:
 
 1. **Strict Channel Isolation (`stdio: ['pipe', 'pipe', 'inherit']`):**
    - `child.stderr` is inherited directly so server logs reach the host's stderr untouched.
    - Glassbox itself **never** writes banners, telemetry summaries, or error messages to `process.stdout`.
-2. **Forward-First Line Relay:**
-   - Two `readline.createInterface({ crlfDelay: Infinity })` streams watch `process.stdin` (host → MCP server) and `child.stdout` (MCP server → host).
-   - Every incoming line is written immediately to the opposite stream (`child.stdin.write(line + '\n')` or `process.stdout.write(line + '\n')`) **before** any JSON parsing happens.
-   - Non-JSON lines or parse failures are silently ignored for telemetry while still relayed intact.
-3. **Asynchronous Request/Response Correlation:**
-   - Outbound JSON-RPC requests containing `method` and a non-null `id` are recorded in an in-memory map `pendingById: Map<string, PendingRpc>` with `startedAt` and `startedMs`.
-   - JSON-RPC notifications (containing `method` without `id`) are emitted immediately with `responseBody: { jsonrpc: '2.0', result: { notification: true } }`.
-   - When a response line arrives on `child.stdout` with a matching `id`, the entry is popped from `pendingById`, latency is computed (`Math.max(1, Date.now() - pending.startedMs)`), and the pair is posted asynchronously to `POST /api/ingest/mcp` with `AbortSignal.timeout(2500)`.
-   - Network or server errors are swallowed silently (`.catch(() => undefined)`), guaranteeing that stopping Glassbox never breaks an active IDE MCP session.
+2. **Verbatim Byte Passthrough + Sideband Line Parser:**
+   - Raw `data` chunks on `process.stdin` and `child.stdout` are written immediately and byte-for-byte to the opposite stream (`child.stdin` / `process.stdout`) before any UTF-8 line splitting or JSON parsing occurs, preserving exact framing, line endings, and non-JSON bytes.
+   - `child.stdin` attaches an `error` listener to swallow benign `EPIPE` errors on rapid server exits, and `SIGINT`/`SIGTERM` are forwarded cleanly to the child process.
+   - A sideband line parser inspects buffered lines asynchronously for telemetry without ever delaying or altering relayed bytes.
+3. **Bidirectional Request/Response & Batch Correlation:**
+   - Separate correlation maps (`clientPending` for host→server requests and `serverPending` for server→host requests such as `sampling`/`roots`) avoid ID collisions across directions.
+   - Handles single JSON-RPC objects as well as **JSON-RPC 2.0 batch arrays** (`[{ ... }, { ... }]`), bidirectional notifications (no `id`), `notifications/cancelled` cleanup, and stale pending-entry eviction.
+   - Matched request/response pairs are posted asynchronously to `POST /api/ingest/mcp` with `AbortSignal.timeout(2500)` and optional Bearer auth. Network/server errors emit at most a single non-fatal warning on `stderr` so stopping Glassbox never breaks an active IDE MCP session.
 4. **Bounded Drain on Child Exit:**
-   - All active HTTP ingest promises are tracked in `inflightPosts: Set<Promise<void>>`. When the child exits, `mcp-wrap` awaits `Promise.race([Promise.allSettled(inflightPosts), setTimeout(1500)])` so short-lived MCP runs do not drop their final trace while never hanging on an unreachable collector.
-5. **Selective Windows Shell Resolution (`needsWindowsShell`):**
-   - On `win32`, `shell: true` is enabled only for `.cmd`/`.bat` files and known shim launchers (`npm`, `npx`, `pnpm`, `pnpx`, `yarn`, `corepack`, `tsx`, `ts-node`, `uvx`), keeping native `.exe` invocations direct.
+   - Active HTTP ingest promises are tracked in `inflightPosts: Set<Promise<void>>`. When the child exits, `mcp-wrap` awaits `Promise.race([Promise.allSettled(inflightPosts), setTimeout(1500)])` so short-lived MCP runs do not drop their final trace while never hanging on an unreachable collector.
+5. **Windows `PATHEXT` Shim Resolution (`resolveSpawnCommand`):**
+   - On `win32`, `resolveSpawnCommand` searches `PATH` and `PATHEXT` (`.exe`, `.cmd`, `.bat`, etc.) directly instead of relying on a hardcoded tool allowlist: native `.exe` binaries spawn directly with `shell: false`, while `.cmd`/`.bat` shims are invoked safely through `cmd.exe` without `shell: true` argument-concatenation hazards.
 
 ## Alternatives Considered
 
 | Alternative | Why Rejected |
 | --- | --- |
-| **Buffered full-message JSON parser before forwarding** | Adds latency to every RPC call and risks deadlocking or corrupting streams if a server sends unexpected non-JSON bytes. |
-| **Direct SQLite writes from `mcp-wrap` process** | Requires opening the SQLite file from every spawned MCP subprocess (increasing WAL lock contention across 5–10 simultaneous Cursor MCP servers) and misses live SSE broadcast to the Studio UI. |
+| **Line-rewriting `readline` relay (`line + '\n'`)** | Normalizes CRLF/LF and risks subtly altering trailing bytes or chunk boundaries; verbatim `data` byte passthrough guarantees zero wire mutation. |
+| **Direct SQLite writes from `mcp-wrap` process** | Increases SQLite lock contention across 5–10 simultaneous Cursor MCP servers and bypasses live SSE broadcast to the Studio UI. |
 | **In-flight mutation / breakpoints for stdio MCP** | Pausing a local stdio pipe mid-call frequently trips aggressive host initialization timeouts (`initialize` / `tools/list` in Claude Desktop & Cursor). Observe-only forwarding keeps IDE sessions rock-solid. |
 
 ## Consequences
 
 ### Positive
 - Drop-in compatibility with Claude Desktop, Cursor, Windsurf, and custom MCP clients by prefixing `"command": "glassbox", "args": ["mcp-wrap", "--", ...]`.
-- Zero risk of stdout frame corruption; safe even when the Glassbox server is offline.
-- Correlated MCP spans appear alongside LLM calls in the same Studio Traces table and Session Waterfall.
+- Byte-for-byte wire fidelity with zero risk of stdout frame corruption; safe even when the Glassbox server is offline.
+- Captures full bidirectional MCP sessions—including server-initiated `sampling`/`roots` requests, notifications, and batch arrays—alongside LLM calls in the same Studio Traces table and Session Waterfall.
 
 ### Negative & Known Limitations
 - **Newline-delimited JSON-RPC framing only:** Matches the official MCP stdio transport specification, but does not parse LSP-style `Content-Length:` framed streams.
-- **Observe-only:** Cannot pause, mutate, or mock stdio MCP calls in-flight (use HTTP MCP via `/mcp` if in-flight breakpoints or chaos injection are required).
-- **Server-initiated requests (sampling/roots):** Currently only client→server `method` requests with `id` are correlated via `pendingById`; server→client RPC requests are forwarded untouched but not separately correlated yet.
+- **Observe-only:** Cannot pause, mutate, or mock stdio MCP calls in-flight (use HTTP MCP via `/mcp`, including Streamable HTTP SSE, when in-flight breakpoints or chaos injection are required).
