@@ -126,6 +126,7 @@ beforeAll(async () => {
     security: {
       allowPrivateUpstreams: false,
       maxBodyBytes: 256, // tight limit to test HTTP 413
+      requireAuthToken: true,
     },
   });
 });
@@ -261,9 +262,24 @@ describe('Glassbox v1.0: Flagship Features E2E', () => {
     });
     expect(valid.status).toBe(200);
 
-    // Valid ?token= query param succeeds (for SSE/export downloads)
-    const validQuery = await fetch(`${authedGlassbox.url}/api/traces?token=secret-v3-token`);
-    expect(validQuery.status).toBe(200);
+    // ?token= query param is rejected on general JSON endpoints like /api/traces
+    const rejectedQuery = await fetch(`${authedGlassbox.url}/api/traces?token=secret-v3-token`);
+    expect(rejectedQuery.status).toBe(401);
+
+    // ?token= query param is allowed ONLY on /api/export and /api/stream
+    const validExportQuery = await fetch(
+      `${authedGlassbox.url}/api/export?format=jsonl&token=secret-v3-token`,
+    );
+    expect(validExportQuery.status).toBe(200);
+
+    const sseCtrl = new AbortController();
+    const validStreamQuery = await fetch(
+      `${authedGlassbox.url}/api/stream?token=secret-v3-token`,
+      { signal: sseCtrl.signal },
+    );
+    expect(validStreamQuery.status).toBe(200);
+    expect(validStreamQuery.headers.get('content-type')).toContain('text/event-stream');
+    sseCtrl.abort();
 
     // SSRF Guard unit + live proxy check (cloud metadata IP blocked with 403)
     const ssrfUnit = validateProxyTargetUrl(
@@ -272,7 +288,8 @@ describe('Glassbox v1.0: Flagship Features E2E', () => {
     );
     expect(ssrfUnit.allowed).toBe(false);
 
-    const ssrfRes = await fetch(
+    // /proxy/* requires auth token when auth is enabled (401 before SSRF check)
+    const unauthProxyRes = await fetch(
       `${authedGlassbox.url}/proxy/http://169.254.169.254/latest/meta-data`,
       {
         method: 'POST',
@@ -280,8 +297,35 @@ describe('Glassbox v1.0: Flagship Features E2E', () => {
         body: JSON.stringify({ model: 'gpt-4o', messages: [] }),
       },
     );
-    expect(ssrfRes.status).toBe(403);
-    const ssrfJson = (await ssrfRes.json()) as { error: { type: string } };
+    expect(unauthProxyRes.status).toBe(401);
+
+    // Authenticated /proxy/* hits SSRF guard -> 403 ssrf_blocked
+    const ssrfAuthedRes = await fetch(
+      `${authedGlassbox.url}/proxy/http://169.254.169.254/latest/meta-data`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-glassbox-token': 'secret-v3-token',
+        },
+        body: JSON.stringify({ model: 'gpt-4o', messages: [] }),
+      },
+    );
+    expect(ssrfAuthedRes.status).toBe(403);
+    const ssrfAuthedJson = (await ssrfAuthedRes.json()) as { error: { type: string } };
+    expect(ssrfAuthedJson.error.type).toBe('ssrf_blocked');
+
+    // Unauthenticated glassbox instance also blocks metadata SSRF with 403 ssrf_blocked
+    const ssrfUnauthedInstanceRes = await fetch(
+      `${glassbox.url}/proxy/http://169.254.169.254/latest/meta-data`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gpt-4o', messages: [] }),
+      },
+    );
+    expect(ssrfUnauthedInstanceRes.status).toBe(403);
+    const ssrfJson = (await ssrfUnauthedInstanceRes.json()) as { error: { type: string } };
     expect(ssrfJson.error.type).toBe('ssrf_blocked');
 
     // Oversized body blocked with HTTP 413 (maxBodyBytes = 256)
@@ -338,13 +382,21 @@ describe('Glassbox v1.0: Flagship Features E2E', () => {
       {
         ...baseTrace,
         id: 'tr_prev_unit',
+        provider: 'openai',
+        status: 'ok',
         model: 'gpt-4o',
+        tools: [],
+        messages: [],
         systemPrompt: `${sharedPrefix}\nCurrent timestamp: 2026-12-04T10:00:00Z\nBe concise.`,
       },
       {
         ...baseTrace,
         id: 'tr_curr_unit',
+        provider: 'openai',
+        status: 'ok',
         model: 'gpt-4o',
+        tools: [],
+        messages: [],
         systemPrompt: `${sharedPrefix}\nCurrent timestamp: 2026-12-04T10:02:15Z\nBe concise.`,
       },
     );
@@ -651,12 +703,9 @@ describe('Glassbox v1.0: Flagship Features E2E', () => {
           fallbackChains: { 'flaky-primary': ['healthy-backup'] },
           maxRetries: 1,
           retryDelayMs: 50,
-          smartCostRouting: {
-            enabled: false,
-            maxPromptTokens: 1500,
-            targetModel: 'gpt-4.1-mini',
-            downgradeModels: ['gpt-4o'],
-          },
+          smartCostRouting: false,
+          smartCostThresholdTokens: 1500,
+          smartCostTargetModel: 'gpt-4.1-mini',
         },
       }),
     });
