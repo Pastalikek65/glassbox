@@ -4,10 +4,10 @@
 
 **Local-First AI Agent & LLM Reverse Proxy, Bidirectional In-Flight Breakpoint Debugger, Prompt Cache-Busting X-Ray & `cache_control` Linter, Stdio MCP Interceptor, Smart Model Gateway & CI Eval Studio.**
 
-*Zero cloud lock-in · Zero runtime dependencies · Zero native C++ addons · ~292 KB npm tarball (77 files, 0 `.map` files)*
+*Zero cloud lock-in · Zero runtime dependencies · Zero native C++ addons · ~292 KB release tarball (77 files, 0 `.map` files)*
 
 [![CI](https://github.com/Pastalikek65/glassbox/actions/workflows/ci.yml/badge.svg)](https://github.com/Pastalikek65/glassbox/actions/workflows/ci.yml)
-[![npm version](https://img.shields.io/npm/v/glassbox-dev?color=22d3ee&label=npm%20glassbox-dev)](https://www.npmjs.com/package/glassbox-dev)
+[![GitHub release](https://img.shields.io/github/v/release/Pastalikek65/glassbox?color=22d3ee&label=release)](https://github.com/Pastalikek65/glassbox/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-339933.svg)](https://nodejs.org)
 [![Bun >= 1.1](https://img.shields.io/badge/Bun-%3E%3D1.1-f472b6.svg)](https://bun.sh)
@@ -27,19 +27,14 @@
 
 Launch the full Studio UI immediately with pre-seeded multi-agent traces, a live prompt cache-busting session, `<thinking>` blocks, MCP JSON-RPC calls, PII redactions, and eval suites—**no API keys, no Docker, no database setup**:
 
-```bash
-npx glassbox-dev demo
-```
-
-Or run with Bun:
+Install directly from the latest [GitHub Release](https://github.com/Pastalikek65/glassbox/releases/latest) tarball:
 
 ```bash
-bunx glassbox-dev demo
+npm install -g https://github.com/Pastalikek65/glassbox/releases/download/v1.0.0/glassbox-dev-1.0.0.tgz
+glassbox demo
 ```
 
-Open **`http://127.0.0.1:4318`** in your browser.
-
-To run from source:
+Or clone and run from source:
 
 ```bash
 git clone https://github.com/Pastalikek65/glassbox.git
@@ -47,6 +42,8 @@ cd glassbox
 bun install && bun run build
 node dist/cli/index.js demo   # or: bun dist/cli/index.js demo
 ```
+
+Open **`http://127.0.0.1:4318`** in your browser.
 
 ---
 
@@ -139,7 +136,7 @@ OTEL_EXPORTER_OTLP_PROTOCOL=http/json OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://
 ### 5-Line GitHub Actions PR Eval Gate
 Add deterministic & LLM-judge eval gating with Job Summary output and a sticky PR report comment (`<!-- glassbox-eval-gate -->`) using the built-in composite action ([`.github/actions/eval-gate`](./.github/actions/eval-gate/action.yml))—zero external action dependencies:
 ```yaml
-- uses: Pastalikek65/glassbox/.github/actions/eval-gate@v1
+- uses: Pastalikek65/glassbox/.github/actions/eval-gate@v1.0.0
   with:
     suite: ./evals/agent-suite.json
     db: ./.glassbox/ci-traces.db
@@ -183,7 +180,7 @@ Every tool below solves a real problem well. Glassbox is built specifically for 
 
 | Capability | **Glassbox** | **Langfuse** | **Arize Phoenix** | **LiteLLM** | **MCP Inspector** | **`claude-tap`** |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Zero-infra install (`npx`, 0 Docker, 0 runtime deps)** | **Yes** | No (PG + ClickHouse + Redis) | Partial (`pip` / Docker) | Partial (`pip` / Docker) | **Yes** | **Yes** |
+| **Zero-infra install (release tarball / source, 0 Docker, 0 runtime deps)** | **Yes** | No (PG + ClickHouse + Redis) | Partial (`pip` / Docker) | Partial (`pip` / Docker) | **Yes** | **Yes** |
 | **Bidirectional In-Flight Breakpoints (Req & JSON Res Edit/Mock/Abort)** | **Yes** | No | No | No | Manual RPC only | No |
 | **Full-Prefix Cache-Busting Diff & Anthropic `cache_control` Linter** | **Yes** | Token counters only | Token counters only | Token counters only | No | Cache metrics |
 | **Bidirectional Stdio MCP Interceptor (`mcp-wrap`)** | **Yes** | No | No | No | Interactive client | No |
