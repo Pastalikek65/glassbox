@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  LayoutDashboard,
   BarChart3,
   BookMarked,
   Bug,
@@ -80,6 +81,7 @@ export function CommandPalette({
     };
 
     const base: CommandAction[] = [
+      { id: 'nav_dashboard', group: 'Views', label: 'Go to Dashboard', icon: LayoutDashboard, run: () => onNavigate('dashboard') },
       { id: 'nav_traces', group: 'Views', label: 'Go to Live Traces', icon: Activity, run: () => onNavigate('traces') },
       { id: 'nav_sessions', group: 'Views', label: 'Go to Agent Sessions Waterfall & DAG', icon: GitBranch, run: () => onNavigate('sessions') },
       { id: 'nav_breakpoints', group: 'Views', label: 'Go to Interactive Breakpoints', icon: Bug, run: () => onNavigate('breakpoints') },

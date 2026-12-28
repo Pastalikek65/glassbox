@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  LayoutDashboard,
   BarChart3,
   Bell,
   BookMarked,
@@ -26,6 +27,7 @@ import {
 import type { GuardrailAlert, ProxyMode } from '../lib/types';
 
 export type NavTab =
+  | 'dashboard'
   | 'traces'
   | 'sessions'
   | 'breakpoints'
@@ -138,6 +140,7 @@ export function Layout({
     badge?: string | number;
     badgeTone?: string;
   }> = [
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'traces', label: 'Live Traces', icon: Activity, badge: traceCount },
     { id: 'sessions', label: 'Agent Sessions', icon: GitBranch, badge: sessionCount },
     {
@@ -351,7 +354,7 @@ export function Layout({
   );
 
   return (
-    <div className="h-screen overflow-hidden flex bg-[#07090e] text-slate-100">
+    <div className="h-dvh overflow-hidden flex bg-[#07090e] text-slate-100">
       {/* Desktop Sidebar */}
       <aside
         className={`hidden md:flex shrink-0 h-full border-r border-slate-800/80 bg-[#0a0d14] flex-col transition-all ${
@@ -523,7 +526,7 @@ export function Layout({
           </div>
         </header>
 
-        <main className="flex-1 overflow-auto p-3 sm:p-5">{children}</main>
+        <main key={activeTab} className="flex-1 overflow-auto p-3 sm:p-5">{children}</main>
       </div>
     </div>
   );

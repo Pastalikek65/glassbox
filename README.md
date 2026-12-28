@@ -307,3 +307,12 @@ Rich messages include severity, rule, alert title, session ID, metric and thresh
 When a trace is available, open its link on the machine running Studio. The link uses
 the local listening port and contains no authentication token. Remote viewers need
 their own access to that port. Test notifications have no trace link.
+
+### Studio dashboard
+
+Studio opens on the Dashboard. Spend, tokens, latency and errors use the latest
+5,000 traces at most. The activity chart shows up to 24 requests in start-time
+order, with one point per request. Switch between latency, tokens and cost,
+then select a point to inspect the trace. The spend chart combines identical
+model names across providers. Select a recent session to open its timeline.
+Guardrail links still open the matching trace directly.
