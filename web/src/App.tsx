@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, KeyRound, Lock, RefreshCw } from 'lucide-react';
+import { Dashboard } from './components/Dashboard';
 import { AnalyticsView } from './components/AnalyticsView';
 import { BreakpointInterceptModal } from './components/BreakpointInterceptModal';
 import { BreakpointsView } from './components/BreakpointsView';
@@ -46,7 +47,9 @@ const SEARCH_DEBOUNCE_MS = 250;
 const SSE_REFRESH_COALESCE_MS = 400;
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('traces');
+  const [activeTab, setActiveTab] = useState<NavTab>(() =>
+    new URLSearchParams(window.location.hash.slice(1)).get('trace') ? 'traces' : 'dashboard',
+  );
   const [traces, setTraces] = useState<TraceSummary[]>([]);
   const [recentTraces, setRecentTraces] = useState<TraceSummary[]>([]);
   const [totalTraces, setTotalTraces] = useState(0);
@@ -682,6 +685,26 @@ export function App() {
       onOpenCommandPalette={() => setPaletteOpen(true)}
       seeding={seeding}
     >
+      {activeTab === 'dashboard' && (
+        <Dashboard
+          analytics={analytics}
+          error={metaError}
+          loading={metaLoading}
+          traces={recentTraces}
+          sessions={sessions}
+          onRefresh={() => { void fetchMeta(); void fetchRecentPool(); }}
+          onNavigate={setActiveTab}
+          onTrace={(id) => {
+            window.history.replaceState(null, '', '#trace=' + encodeURIComponent(id));
+            setActiveTab('traces');
+          }}
+          onSession={(id) => {
+            setFocusedSessionId(id);
+            setActiveTab('sessions');
+          }}
+        />
+      )}
+
       {activeTab === 'traces' && (
         <TracesView
           traces={traces}
