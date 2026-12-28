@@ -265,7 +265,7 @@ export async function startServer(
         });
         for (const rawTrace of ingested) {
           const trace = redactOtlpTrace(rawTrace, settings);
-          persistTraceAndGuardrails(store, bus, trace, settings);
+          persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
         }
         res.writeHead(200, {
           'content-type': 'application/json; charset=utf-8',

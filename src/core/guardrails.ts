@@ -192,10 +192,60 @@ export function evaluatePostTraceGuardrails(
   return alerts;
 }
 
+const badges = {
+  critical: { icon: '🔴', color: 0xdc2626 },
+  warn: { icon: '🟠', color: 0xf59e0b },
+  info: { icon: '🔵', color: 0x2563eb },
+};
+
+export function alertPayload(target: URL, alert: GuardrailAlert, studioPort = 4318) {
+  const slack = target.hostname === 'hooks.slack.com';
+  const discord = ['discord.com', 'discordapp.com'].includes(target.hostname)
+    && target.pathname.startsWith('/api/webhooks/');
+  if (!slack && !discord) return { event: 'glassbox.guardrail.alert', alert };
+
+  const { icon, color } = badges[alert.severity];
+  const heading = `${icon} ${alert.severity.toUpperCase()} · ${alert.rule}`;
+  const session = Array.from(alert.sessionId || '—').slice(0, 400).join('');
+  const fields = [
+    { name: 'Session', value: session },
+    { name: 'Metric', value: String(alert.metricValue) },
+    { name: 'Threshold', value: String(alert.threshold) },
+  ];
+  // Use the listening socket, never a client-supplied Host header or auth token.
+  const link = alert.traceId
+    ? `http://127.0.0.1:${studioPort}/#trace=${encodeURIComponent(alert.traceId)}`
+    : undefined;
+  if (slack) {
+    const plain = (text: string) => ({ type: 'plain_text', text });
+    return {
+      text: heading,
+      blocks: [
+        { type: 'header', text: plain(heading) },
+        { type: 'section', text: plain(alert.title.slice(0, 1000)),
+          fields: fields.map(({ name, value }) => plain(`${name}\n${value}`)) },
+        ...(link ? [{ type: 'section', text: { type: 'mrkdwn', text: `<${link}|Open trace in local Studio>` } }] : []),
+      ],
+    };
+  }
+  return {
+    allowed_mentions: { parse: [] },
+    embeds: [{
+      title: heading,
+      description: alert.title.slice(0, 1000),
+      color,
+      fields: fields.map(field => ({ ...field, inline: field.name !== 'Session' })),
+      timestamp: alert.createdAt,
+      ...(link ? { url: link } : {}),
+    }],
+  };
+}
+
 export async function dispatchAlertWebhook(
   webhookUrl: string,
   alert: GuardrailAlert,
   allowPrivate = false,
+  studioPort?: number,
 ): Promise<{ ok: boolean; status?: number; error?: string }> {
   const trimmed = (webhookUrl || '').trim();
   if (!trimmed) return { ok: false, error: 'Webhook URL is empty' };
@@ -211,7 +261,7 @@ export async function dispatchAlertWebhook(
     const res = await fetch(trimmed, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'user-agent': 'glassbox-guardrails/2.0' },
-      body: JSON.stringify({ event: 'glassbox.guardrail.alert', alert }),
+      body: JSON.stringify(alertPayload(new URL(trimmed), alert, studioPort)),
       signal: controller.signal,
       redirect: 'manual',
     });

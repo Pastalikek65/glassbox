@@ -102,7 +102,14 @@ export function TracesView({
   onOpenCompare,
   onNotify,
 }: TracesViewProps) {
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(() =>
+    new URLSearchParams(window.location.hash.slice(1)).get('trace'),
+  );
+  useEffect(() => {
+    if (new URLSearchParams(window.location.hash.slice(1)).has('trace')) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+  }, []);
   const [detail, setDetail] = useState<TraceRecord | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [compareIds, setCompareIds] = useState<string[]>([]);

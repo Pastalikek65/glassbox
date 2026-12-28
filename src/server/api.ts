@@ -624,7 +624,7 @@ export async function handleApiRequest(
         responseBody: body.responseBody ?? {},
         settings,
       });
-      persistTraceAndGuardrails(store, bus, trace, settings);
+      persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
       sendJson(res, 201, trace);
       return true;
     }
@@ -724,6 +724,7 @@ export async function handleApiRequest(
           createdAt: new Date().toISOString(),
         },
         settings.security.allowPrivateUpstreams,
+        req.socket.localPort,
       );
       sendJson(res, result.ok ? 200 : 400, result, allowedCorsOrigin);
       return true;
