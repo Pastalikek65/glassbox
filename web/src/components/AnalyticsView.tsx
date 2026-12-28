@@ -1,3 +1,7 @@
+import { PeriodPicker, type PeriodProps } from './PeriodPicker';
+import { api } from '../lib/api';
+import { bounds } from '../lib/period';
+import { costBreakdown } from '../lib/costs';
 import React from 'react';
 import {
   Activity,
@@ -11,7 +15,6 @@ import {
 } from 'lucide-react';
 import { formatDuration, formatTokens, formatUsd } from '../lib/api';
 import type { AnalyticsSummary, Provider } from '../lib/types';
-import { ProviderBadge } from './Badges';
 
 const PROVIDER_COLORS: Record<Provider, string> = {
   openai: '#10b981',
@@ -35,7 +38,58 @@ const PROVIDER_LABELS: Record<Provider, string> = {
   custom: 'Custom',
 };
 
-export function AnalyticsView({
+export function AnalyticsView({ period, onPeriod, ...props }: PeriodProps & React.ComponentProps<typeof Report>) {
+  const [result, setResult] = React.useState<{ key: string; data?: AnalyticsSummary; error?: string }>();
+  const [retry, setRetry] = React.useState(0);
+  const key = period.start + '/' + period.end;
+  React.useEffect(() => {
+    if (!period.start) return;
+    const controller = new AbortController();
+    api.getAnalytics(bounds(period), controller.signal).then(data => {
+      if (!controller.signal.aborted) setResult({ key, data });
+    }).catch(err => {
+      if (!controller.signal.aborted) setResult({ key, error: String(err) });
+    });
+    return () => controller.abort();
+  }, [key, period, props.analytics, retry]);
+  const current = result?.key === key ? result : undefined;
+  return <div className="space-y-4 cost-view">
+    <header className="studio-heading">
+      <div><h1>Cost &amp; Analytics</h1><p>All providers and statuses · Latest 5,000 traces in the period</p></div>
+      <PeriodPicker period={period} onPeriod={onPeriod}/>
+    </header>
+    {period.start ? <Report analytics={current?.data ?? null} error={current?.error}
+      loading={!current} onRetry={() => { setResult(undefined); setRetry(n => n + 1); }}
+      onSelectSession={props.onSelectSession}/> : <Report {...props}/>}
+  </div>;
+}
+
+function CostTable({ analytics }: { analytics: AnalyticsSummary }) {
+  const [providers, setProviders] = React.useState(false);
+  const rows = costBreakdown(analytics.byModel, providers);
+  return <section className="cost-table">
+    <header>
+      <div><h2>Cost breakdown</h2><p>Effective rates use recorded spend and combined input and output tokens.</p></div>
+      <div className="period-options" aria-label="Group costs" role="group">
+        <button aria-pressed={!providers} onClick={() => setProviders(false)}>Model</button>
+        <button aria-pressed={providers} onClick={() => setProviders(true)}>Provider</button>
+      </div>
+    </header>
+    {rows.length ? <div className="overflow-x-auto"><table>
+      <thead><tr>{[providers ? 'Provider' : 'Provider / model', 'Spend share', 'Calls', 'Tokens', 'Cost / call', 'Cost / 1M tokens', 'Spend'].map(label => <th key={label}>{label}</th>)}</tr></thead>
+      <tbody>{rows.map(row => <tr key={row.name}>
+        <th scope="row">{row.name}</th>
+        <td><div className="cost-share"><span><i style={{ width: row.share + '%' }}/></span>{row.share.toFixed(1)}%</div></td>
+        <td>{row.calls.toLocaleString()}</td><td>{formatTokens(row.tokens)}</td>
+        <td>{row.perCall === null ? '—' : formatUsd(row.perCall)}</td>
+        <td>{row.perMillion === null ? '—' : formatUsd(row.perMillion)}</td>
+        <td>{formatUsd(row.cost)}</td>
+      </tr>)}</tbody>
+    </table></div> : <p className="p-4">No costs recorded for this period.</p>}
+  </section>;
+}
+
+function Report({
   analytics,
   loading = false,
   error = null,
@@ -73,7 +127,7 @@ export function AnalyticsView({
   }
 
   const t = analytics.totals;
-  const maxModelCost = Math.max(0.00001, ...analytics.byModel.map((m) => m.costUsd));
+
   const maxHourTraces = Math.max(1, ...analytics.byHour.map((h) => h.traces));
 
   // Aggregate provider distribution
@@ -115,7 +169,7 @@ export function AnalyticsView({
         <KpiCard
           label="Total Spend"
           value={formatUsd(t.totalCostUsd)}
-          sub={`Saved ${formatUsd(t.savedCostUsd)} via replay cache`}
+          sub={`Est. cache savings ${formatUsd(t.savedCostUsd)}`}
           icon={Coins}
           tone="text-emerald-300"
         />
@@ -240,47 +294,9 @@ export function AnalyticsView({
         </div>
       </div>
 
-      {/* Charts Row */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div className="lg:col-span-6 rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-3">
-          <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Cost & Usage by Model
-          </div>
-          {analytics.byModel.length === 0 ? (
-            <div className="text-xs text-slate-500 py-8 text-center">No model telemetry yet.</div>
-          ) : (
-            <div className="space-y-3">
-              {analytics.byModel.map((m) => {
-                const widthPct = Math.max(4, (m.costUsd / maxModelCost) * 100);
-                return (
-                  <div key={`${m.provider}-${m.model}`} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <div className="flex items-center gap-2">
-                        <ProviderBadge provider={m.provider} />
-                        <span className="font-mono text-slate-200">{m.model}</span>
-                      </div>
-                      <div className="font-mono text-slate-300 flex items-center gap-3">
-                        <span className="text-slate-500">{m.traces} calls</span>
-                        <span className="text-slate-400">{formatDuration(m.avgDurationMs)}</span>
-                        <span className="text-emerald-300">{formatUsd(m.costUsd)}</span>
-                      </div>
-                    </div>
-                    <div className="h-2 rounded-full bg-slate-900 overflow-hidden">
-                      <div
-                        style={{ width: `${m.costUsd === 0 ? 4 : widthPct}%` }}
-                        className={`h-full rounded-full ${
-                          m.costUsd === 0 ? 'bg-violet-500/70' : 'bg-cyan-400/80'
-                        }`}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <div className="lg:col-span-6 rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-3">
+      <CostTable analytics={analytics} />
+      <div>
+        <div className="rounded-xl border border-slate-800 bg-[#0c1018] p-4 space-y-3">
           <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
             Traffic & Error Volume by Hour
           </div>

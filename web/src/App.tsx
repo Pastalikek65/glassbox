@@ -1,3 +1,5 @@
+import { allTime, bounds, type Period } from './lib/period';
+import type { FilterSummary } from './lib/api';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, KeyRound, Lock, RefreshCw } from 'lucide-react';
 import { Dashboard } from './components/Dashboard';
@@ -78,6 +80,10 @@ export function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [unlockingAuth, setUnlockingAuth] = useState(false);
   const [authVersion, setAuthVersion] = useState(0);
+
+  const [period, setPeriod] = useState<Period>(allTime);
+  const [summary, setSummary] = useState<FilterSummary>();
+  const onPeriod = (value: Period) => { setPeriod(value); setPageOffset(0); };
 
   // Filters, Pagination & Sorting
   const [search, setSearch] = useState('');
@@ -161,6 +167,7 @@ export function App() {
     setPageOffset(0);
   };
   const handleClearFilters = () => {
+    setPeriod(allTime);
     setSearch('');
     setDebouncedSearch('');
     setProviderFilter('all');
@@ -191,6 +198,8 @@ export function App() {
       try {
         const res = await api.getTraces(
           {
+            ...bounds(period),
+            summary: true,
             q: debouncedSearch || undefined,
             provider: providerFilter,
             status: statusFilter,
@@ -208,10 +217,12 @@ export function App() {
           const clampedOffset = Math.max(0, Math.floor((res.total - 1) / pageSize) * pageSize);
           setPageOffset(clampedOffset);
         }
+        setSummary(res.summary);
         setTraces(res.items);
         setTotalTraces(res.total);
         // Reuse unfiltered first-page items for the cross-view trace pool when no filter is active
         const isUnfiltered =
+          !period.start &&
           !debouncedSearch &&
           providerFilter === 'all' &&
           statusFilter === 'all' &&
@@ -238,6 +249,7 @@ export function App() {
       }
     },
     [
+      period,
       debouncedSearch,
       providerFilter,
       statusFilter,
@@ -359,7 +371,7 @@ export function App() {
   fetchPendingBreakpointsRef.current = fetchPendingBreakpoints;
   notifyRef.current = notify;
   hasFiltersRef.current = Boolean(
-    debouncedSearch ||
+    period.start || debouncedSearch ||
       providerFilter !== 'all' ||
       statusFilter !== 'all' ||
       warningsOnly ||
@@ -707,6 +719,8 @@ export function App() {
 
       {activeTab === 'traces' && (
         <TracesView
+          period={period} onPeriod={onPeriod} summary={summary}
+          onCosts={() => setActiveTab('analytics')}
           traces={traces}
           totalTraces={totalTraces}
           pageSize={pageSize}
@@ -848,6 +862,7 @@ export function App() {
 
       {activeTab === 'analytics' && (
         <AnalyticsView
+          period={period} onPeriod={onPeriod}
           analytics={analytics}
           loading={metaLoading}
           error={metaError}
