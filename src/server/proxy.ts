@@ -482,7 +482,7 @@ export async function handleProxyRequest(
       responseBody: errorBody,
       settings,
     });
-    persistTraceAndGuardrails(store, bus, trace, settings);
+    persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
     res.writeHead(403, {
       'content-type': 'application/json',
       'x-glassbox-trace-id': trace.id,
@@ -567,6 +567,7 @@ export async function handleProxyRequest(
         settings.guardrails.webhookUrl,
         blockAlert,
         settings.security.allowPrivateUpstreams,
+        req.socket.localPort,
       );
     }
 
@@ -669,7 +670,7 @@ export async function handleProxyRequest(
           responseBody: errBody,
           settings,
         });
-        persistTraceAndGuardrails(store, bus, trace, settings);
+        persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
         if (!res.writableEnded && !res.destroyed) {
           res.writeHead(statusCode, {
             'content-type': 'application/json',
@@ -728,7 +729,7 @@ export async function handleProxyRequest(
           responseBody: mockBody,
           settings,
         });
-        persistTraceAndGuardrails(store, bus, trace, settings);
+        persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
         if (!res.writableEnded && !res.destroyed) {
           res.writeHead(mockStatus, {
             'content-type': 'application/json',
@@ -799,7 +800,7 @@ export async function handleProxyRequest(
         responseBody: decision.errorBody,
         settings,
       });
-      persistTraceAndGuardrails(store, bus, trace, settings);
+      persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
 
       res.writeHead(decision.statusCode, {
         'content-type': 'application/json',
@@ -900,7 +901,7 @@ export async function handleProxyRequest(
           responseBody: { streamed: true, cachedChunks: cassette.sseChunks.length },
           settings,
         });
-        persistTraceAndGuardrails(store, bus, trace, settings);
+        persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
 
         const replayHeaders: Record<string, string> = {};
         for (const [k, v] of Object.entries(cassette.responseHeaders || {})) {
@@ -953,7 +954,7 @@ export async function handleProxyRequest(
         responseBody: cassette.responseBody,
         settings,
       });
-      persistTraceAndGuardrails(store, bus, trace, settings);
+      persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
 
       res.writeHead(cassette.httpStatus, {
         'content-type': 'application/json',
@@ -1003,7 +1004,7 @@ export async function handleProxyRequest(
         responseBody: errorBody,
         settings,
       });
-      persistTraceAndGuardrails(store, bus, trace, settings);
+      persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
       res.writeHead(404, {
         'content-type': 'application/json',
         'x-glassbox-trace-id': trace.id,
@@ -1205,7 +1206,7 @@ export async function handleProxyRequest(
         settings,
       });
 
-      persistTraceAndGuardrails(store, bus, trace, settings);
+      persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
 
       if (!res.writableEnded && !res.destroyed) {
         res.writeHead(502, {
@@ -1395,7 +1396,7 @@ export async function handleProxyRequest(
         settings,
       });
 
-      persistTraceAndGuardrails(store, bus, trace, settings);
+      persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
 
       if (
         settings.proxyMode === 'record' &&
@@ -1551,7 +1552,7 @@ export async function handleProxyRequest(
             responseBody: errBody,
             settings,
           });
-          persistTraceAndGuardrails(store, bus, trace, settings);
+          persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
           if (!res.writableEnded && !res.destroyed) {
             res.writeHead(statusCode, {
               'content-type': 'application/json',
@@ -1610,7 +1611,7 @@ export async function handleProxyRequest(
             responseBody: mockBody,
             settings,
           });
-          persistTraceAndGuardrails(store, bus, trace, settings);
+          persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
           if (!res.writableEnded && !res.destroyed) {
             res.writeHead(mockStatus, {
               'content-type': 'application/json',
@@ -1686,7 +1687,7 @@ export async function handleProxyRequest(
       settings,
     });
 
-    persistTraceAndGuardrails(store, bus, trace, settings);
+    persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
 
     if (settings.proxyMode === 'record' && finalHttpStatus < 400 && textLike) {
       saveCassette(store, {
@@ -1745,7 +1746,7 @@ export async function handleProxyRequest(
       settings,
     });
 
-    persistTraceAndGuardrails(store, bus, trace, settings);
+    persistTraceAndGuardrails(store, bus, trace, settings, req.socket.localPort);
 
     if (!res.writableEnded && !res.destroyed) {
       if (!res.headersSent) {
@@ -1967,6 +1968,7 @@ export function persistTraceAndGuardrails(
   bus: TraceEventBus,
   trace: TraceRecord,
   settings: GlassboxSettings,
+  studioPort?: number,
 ): void {
   // Run Prompt Cache-Busting Detector against previous turn in the same session
   const prevTrace = store.getLatestTraceForSession(trace.sessionId, trace.id);
@@ -2003,6 +2005,7 @@ export function persistTraceAndGuardrails(
         settings.guardrails.webhookUrl,
         alert,
         settings.security.allowPrivateUpstreams,
+        studioPort,
       );
     }
   }

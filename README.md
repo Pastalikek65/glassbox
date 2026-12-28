@@ -295,3 +295,15 @@ Built via a deterministic multi-stage `Dockerfile` (`oven/bun:1-slim` builder �
 - Vulnerability disclosures: [SECURITY.md](./SECURITY.md)
 
 Licensed under the [MIT License](./LICENSE).
+
+### Guardrail notifications
+
+Set the webhook URL in Studio’s Guardrails settings and use the test button to check delivery.
+Glassbox automatically sends Slack Block Kit messages to `hooks.slack.com` and Discord embeds
+to `discord.com/api/webhooks/…` and `discordapp.com/api/webhooks/…`. Other receivers continue
+to get `{ "event": "glassbox.guardrail.alert", "alert": … }`.
+
+Rich messages include severity, rule, alert title, session ID, metric and threshold.
+When a trace is available, open its link on the machine running Studio. The link uses
+the local listening port and contains no authentication token. Remote viewers need
+their own access to that port. Test notifications have no trace link.
