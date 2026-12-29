@@ -151,6 +151,8 @@ Add deterministic & LLM-judge eval gating with Job Summary output and a sticky P
 <details open>
 <summary><strong>1. Live Traces, FTS5 Search & Context Window X-Ray</strong></summary>
 <br />
+Use the header switch to save a light or dark theme in this browser. Live Traces and Cost & Analytics share a local calendar range (today, 7 days, 30 days, or custom dates including the final day). Trace totals include every matching page. Analytics covers all providers and statuses for the latest 5,000 traces in the period. Model and provider rates divide recorded spend by calls or combined input and output tokens.
+
 <img src="./docs/assets/studio-traces.png" alt="Glassbox Live Traces view with KPI ribbon, FTS5 search, multi-provider traces, and token/latency/cost breakdown" width="100%" />
 </details>
 

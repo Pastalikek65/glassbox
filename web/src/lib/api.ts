@@ -23,6 +23,14 @@ import type {
   TraceSummary,
 } from './types';
 
+export interface FilterSummary {
+  spend: number;
+  tokens: number;
+  latency: number;
+  errors: number;
+  failedSpend: number;
+}
+
 const AUTH_TOKEN_KEY = 'glassbox_auth_token';
 
 export function getStoredAuthToken(): string {
@@ -143,7 +151,7 @@ export const api = {
       }
     }
     const qs = sp.toString();
-    return request<{ items: TraceSummary[]; total: number; limit: number; offset: number }>(
+    return request<{ items: TraceSummary[]; total: number; limit: number; offset: number; summary?: FilterSummary }>(
       `/api/traces${qs ? `?${qs}` : ''}`,
       signal ? { signal } : undefined,
     );
@@ -234,7 +242,8 @@ export const api = {
   getSessionWaterfall: (id: string) =>
     request<SessionWaterfall>(`/api/sessions/${encodeURIComponent(id)}`),
 
-  getAnalytics: () => request<AnalyticsSummary>('/api/analytics'),
+  getAnalytics: (period?: Record<string, string>, signal?: AbortSignal) =>
+    request<AnalyticsSummary>('/api/analytics' + (period ? '?' + new URLSearchParams(period) : ''), { signal }),
 
   replayTrace: (payload: {
     sourceTraceId: string;

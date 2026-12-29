@@ -205,6 +205,24 @@ export async function handleApiRequest(
       return true;
     }
 
+    const period: { from?: string; until?: string } = {};
+    if (method === 'GET' && (pathname === '/api/traces' || pathname === '/api/analytics')) {
+      for (const key of ['from', 'until'] as const) {
+        const value = urlObj.searchParams.get(key);
+        if (value === null) continue;
+        const timestamp = new Date(value);
+        if (!Number.isFinite(timestamp.getTime()) || timestamp.toISOString() !== value) {
+          reply(400, { error: 'Expected a UTC timestamp with milliseconds for ' + key });
+          return true;
+        }
+        period[key] = value;
+      }
+      if (period.from && period.until && period.from >= period.until) {
+        reply(400, { error: 'from must precede until' });
+        return true;
+      }
+    }
+
     // Traces list & clear
     if (pathname === '/api/traces' && method === 'GET') {
       const sp = urlObj.searchParams;
@@ -221,6 +239,8 @@ export async function handleApiRequest(
         undefined;
       const sortDir = (sp.get('sortDir') as 'asc' | 'desc' | null) ?? undefined;
       const result = store.listTraces({
+        ...period,
+        summary: sp.get('summary') === 'true',
         q: sp.get('q') ?? undefined,
         provider: (sp.get('provider') as Provider | 'all' | null) ?? undefined,
         model: sp.get('model') ?? undefined,
@@ -311,7 +331,7 @@ export async function handleApiRequest(
 
     // Analytics
     if (pathname === '/api/analytics' && method === 'GET') {
-      sendJson(res, 200, store.getAnalytics());
+      sendJson(res, 200, store.getAnalytics(period));
       return true;
     }
 

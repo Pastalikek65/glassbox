@@ -16,6 +16,8 @@ import {
   GitBranch,
   History,
   Menu,
+  Sun,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   RotateCcw,
@@ -88,6 +90,13 @@ export function Layout({
   seeding,
   children,
 }: LayoutProps) {
+  const [light, setLight] = useState(() => document.documentElement.classList.contains('light'));
+  const toggleTheme = () => {
+    document.documentElement.classList.toggle('light', !light);
+    document.documentElement.classList.toggle('dark', light);
+    setLight(!light);
+    try { localStorage.setItem('glassbox.theme', light ? 'dark' : 'light'); } catch { /* Session only */ }
+  };
   const [copied, setCopied] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -427,6 +436,11 @@ export function Layout({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button className="theme-toggle" onClick={toggleTheme}
+              aria-label={light ? 'Switch to dark theme' : 'Switch to light theme'}
+              title={light ? 'Dark theme' : 'Light theme'}>
+              {light ? <Moon size={16}/> : <Sun size={16}/>}
+            </button>
             {/* Quick Mode Switcher */}
             <div className="hidden lg:flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5">
               {MODE_OPTIONS.map((m) => {

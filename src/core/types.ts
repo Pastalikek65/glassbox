@@ -621,7 +621,13 @@ export interface EvalMatrixResult {
   cells: EvalMatrixCell[];
 }
 
-export interface TraceFilters {
+export interface TracePeriod {
+  from?: string;
+  until?: string;
+}
+
+export interface TraceFilters extends TracePeriod {
+  summary?: boolean;
   q?: string;
   provider?: Provider | 'all';
   model?: string;

@@ -28,6 +28,7 @@ import type {
   SessionSummary,
   SessionWaterfall,
   TraceFilters,
+  TracePeriod,
   TraceRecord,
   TraceStatus,
   TraceSummary,
@@ -120,6 +121,20 @@ const ANALYTICS_COLUMNS = `
   duration_ms, ttft_ms, input_tokens, output_tokens, cached_tokens,
   total_tokens, cost_usd, warnings_json, redaction_count
 `;
+
+function periodQuery({ from, until }: TracePeriod) {
+  const clauses: string[] = [];
+  const params: string[] = [];
+  if (from) { clauses.push('started_at >= ?'); params.push(from); }
+  if (until) { clauses.push('started_at < ?'); params.push(until); }
+  return { clauses, params, where: clauses.length ? 'WHERE ' + clauses.join(' AND ') : '' };
+}
+
+interface TracePage {
+  items: TraceSummary[];
+  total: number;
+  summary?: { spend: number; tokens: number; errors: number; latency: number; failedSpend: number };
+}
 
 export class GlassboxStore {
   private readonly db: SqliteDatabase;
@@ -745,9 +760,8 @@ export class GlassboxStore {
     };
   }
 
-  listTraces(filters: TraceFilters = {}): { items: TraceSummary[]; total: number } {
-    const baseClauses: string[] = [];
-    const baseParams: unknown[] = [];
+  listTraces(filters: TraceFilters = {}): TracePage {
+    const { clauses: baseClauses, params: baseParams } = periodQuery(filters);
 
     if (filters.provider && filters.provider !== 'all') {
       baseClauses.push('provider = ?');
@@ -795,7 +809,7 @@ export class GlassboxStore {
     const sortCol = allowedSortCols[filters.sortBy ?? 'started_at'] ?? 'started_at';
     const sortDir = filters.sortDir === 'asc' ? 'ASC' : 'DESC';
 
-    const runQuery = (useFts: boolean): { items: TraceSummary[]; total: number } => {
+    const runQuery = (useFts: boolean): TracePage => {
       const clauses = [...baseClauses];
       const params = [...baseParams];
       const rawQ = filters.q ? filters.q.replace(/\u0000/g, '').trim() : '';
@@ -828,8 +842,13 @@ export class GlassboxStore {
       }
 
       const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      // Aggregate the same result set as the page, before LIMIT and OFFSET.
+      const metrics = filters.summary ? `,
+        SUM(cost_usd) AS spend, SUM(total_tokens) AS tokens, AVG(duration_ms) AS latency,
+        SUM(status IN ('error','chaos_injected')) AS errors,
+        SUM(CASE WHEN status IN ('error','chaos_injected') THEN cost_usd ELSE 0 END) AS failed` : '';
       const countRow = this.db
-        .prepare(`SELECT COUNT(*) AS cnt FROM traces ${whereSql}`)
+        .prepare(`SELECT COUNT(*) AS cnt${metrics} FROM traces ${whereSql}`)
         .get(...params);
       const total = Number(countRow?.cnt ?? 0);
 
@@ -840,7 +859,12 @@ export class GlassboxStore {
         .all(...params, limit, offset);
 
       const items = rows.map((r) => this.mapSummaryRow(r));
-      return { items, total };
+      if (!filters.summary) return { items, total };
+      return { items, total, summary: {
+        spend: Number(countRow?.spend ?? 0), tokens: Number(countRow?.tokens ?? 0),
+        latency: Math.round(Number(countRow?.latency ?? 0)), errors: Number(countRow?.errors ?? 0),
+        failedSpend: Number(countRow?.failed ?? 0),
+      } };
     };
 
     try {
@@ -860,10 +884,11 @@ export class GlassboxStore {
 
   // --- Sessions & Waterfall ---
 
-  listSessions(): SessionSummary[] {
+  listSessions(period: TracePeriod = {}): SessionSummary[] {
+    const { where, params } = periodQuery(period);
     const rows = this.db
-      .prepare(`SELECT ${SESSION_AGG_COLUMNS} FROM traces ORDER BY started_at ASC`)
-      .all();
+      .prepare(`SELECT ${SESSION_AGG_COLUMNS} FROM traces ${where} ORDER BY started_at ASC`)
+      .all(...params);
     const bySession = new Map<string, Array<Record<string, unknown>>>();
 
     for (const row of rows) {
@@ -1022,11 +1047,12 @@ export class GlassboxStore {
 
   // --- Analytics ---
 
-  getAnalytics(): AnalyticsSummary {
+  getAnalytics(period: TracePeriod = {}): AnalyticsSummary {
+    const { where, params } = periodQuery(period);
     const rows = this.db
-      .prepare(`SELECT ${ANALYTICS_COLUMNS} FROM traces ORDER BY started_at DESC LIMIT ?`)
-      .all(5000);
-    const sessions = this.listSessions();
+      .prepare(`SELECT ${ANALYTICS_COLUMNS} FROM traces ${where} ORDER BY started_at DESC LIMIT ?`)
+      .all(...params, 5000);
+    const sessions = this.listSessions(period);
 
     let totalCostUsd = 0;
     let savedCostUsd = 0;

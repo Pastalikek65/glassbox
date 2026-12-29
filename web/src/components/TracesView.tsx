@@ -1,3 +1,6 @@
+import { bounds } from '../lib/period';
+import { PeriodPicker, type PeriodProps } from './PeriodPicker';
+import type { FilterSummary } from '../lib/api';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -37,7 +40,9 @@ import { TraceInspectorDrawer } from './traces/TraceInspectorDrawer';
 export type SortColumn = 'started_at' | 'cost_usd' | 'duration_ms' | 'total_tokens';
 export type SortDirection = 'asc' | 'desc';
 
-interface TracesViewProps {
+interface TracesViewProps extends PeriodProps {
+  summary?: FilterSummary;
+  onCosts: () => void;
   traces: TraceSummary[];
   totalTraces: number;
   pageSize: number;
@@ -71,6 +76,7 @@ interface TracesViewProps {
 }
 
 export function TracesView({
+  period, onPeriod, summary, onCosts,
   traces,
   totalTraces,
   pageSize,
@@ -80,7 +86,7 @@ export function TracesView({
   sortBy,
   sortDir,
   onSortChange,
-  liveStreams,
+  liveStreams: streams,
   analytics,
   fts5Enabled,
   loading,
@@ -233,13 +239,15 @@ export function TracesView({
   };
 
   const hasActiveFilters = Boolean(
-    search.trim() ||
+    period.start || search.trim() ||
       providerFilter !== 'all' ||
       statusFilter !== 'all' ||
       warningsOnly ||
       starredOnly,
   );
   const dbTotalTraces = analytics?.totals.totalTraces ?? totalTraces;
+  const { from, until } = bounds(period);
+  const liveStreams = streams.filter(s => (!from || s.startedAt >= from) && (!until || s.startedAt < until));
   const isTrulyEmptyDb = !loading && dbTotalTraces === 0 && totalTraces === 0 && traces.length === 0 && liveStreams.length === 0 && !hasActiveFilters;
   const isEmptyFilteredResult = !loading && traces.length === 0 && liveStreams.length === 0 && (hasActiveFilters || dbTotalTraces > 0);
 
@@ -248,61 +256,25 @@ export function TracesView({
   const totalPages = Math.max(1, Math.ceil(totalTraces / pageSize));
   const currentPage = Math.min(totalPages, Math.floor(pageOffset / pageSize) + 1);
 
-  const totals = analytics?.totals;
+  const cards = summary ? [
+    ['Matching traces', totalTraces.toLocaleString(), summary.errors + (summary.errors === 1 ? ' error' : ' errors')],
+    ['Spend', formatUsd(summary.spend), formatUsd(summary.failedSpend) + ' on errors'],
+    ['Cost / trace', totalTraces ? formatUsd(summary.spend / totalTraces) : '—', 'Across all pages'],
+    ['Tokens', formatTokens(summary.tokens), 'Input + output'],
+    ['Mean latency', totalTraces ? formatDuration(summary.latency) : '—', 'Per request'],
+  ] : [];
 
   return (
-    <div className="space-y-4">
-      {/* KPI Ribbon */}
-      {totals && (
-        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-          <div className="rounded-xl border border-slate-800/90 bg-[#0c1018] p-3.5">
-            <div className="text-[11px] text-slate-400">Captured Traces</div>
-            <div className="text-xl font-bold font-mono text-white mt-0.5">
-              {totals.totalTraces.toLocaleString()}
-            </div>
-            <div className="text-[11px] text-slate-500 mt-0.5">
-              {totals.totalSessions} session(s)
-            </div>
-          </div>
-          <div className="rounded-xl border border-slate-800/90 bg-[#0c1018] p-3.5">
-            <div className="text-[11px] text-slate-400">Total Spend</div>
-            <div className="text-xl font-bold font-mono text-emerald-300 mt-0.5">
-              {formatUsd(totals.totalCostUsd)}
-            </div>
-            <div className="text-[11px] text-cyan-400/80 mt-0.5">
-              Saved {formatUsd(totals.savedCostUsd)} via cache
-            </div>
-          </div>
-          <div className="rounded-xl border border-slate-800/90 bg-[#0c1018] p-3.5">
-            <div className="text-[11px] text-slate-400">Latency (Avg / p95)</div>
-            <div className="text-xl font-bold font-mono text-slate-100 mt-0.5">
-              {formatDuration(totals.avgDurationMs)}
-            </div>
-            <div className="text-[11px] text-slate-500 mt-0.5">
-              p95 {formatDuration(totals.p95DurationMs)} · TTFT {totals.avgTtftMs}ms
-            </div>
-          </div>
-          <div className="rounded-xl border border-slate-800/90 bg-[#0c1018] p-3.5">
-            <div className="text-[11px] text-slate-400">Tokens Processed</div>
-            <div className="text-xl font-bold font-mono text-cyan-200 mt-0.5">
-              {formatTokens(totals.totalInputTokens + totals.totalOutputTokens)}
-            </div>
-            <div className="text-[11px] text-slate-500 mt-0.5">
-              {formatTokens(totals.totalCachedTokens)} cached tokens
-            </div>
-          </div>
-          <div className="rounded-xl border border-slate-800/90 bg-[#0c1018] p-3.5 col-span-2 lg:col-span-1">
-            <div className="text-[11px] text-slate-400">Reliability & Privacy</div>
-            <div className="text-xl font-bold font-mono text-amber-200 mt-0.5">
-              {totals.errorRatePct}% err
-            </div>
-            <div className="text-[11px] text-slate-500 mt-0.5">
-              {totals.totalRedactions} secrets/PII redacted
-            </div>
-          </div>
-        </div>
-      )}
-
+    <div className="trace-explorer space-y-4">
+      <header className="studio-heading">
+        <div><h1>Live Traces</h1><p>Request history · Local time</p></div>
+        <PeriodPicker period={period} onPeriod={onPeriod}/>
+      </header>
+      <div className="trace-summary" aria-busy={loading}>
+        {cards.map(([label, value, detail]) => <div key={label}>
+          <span>{label}</span><strong>{value}</strong><small>{detail}</small>
+        </div>)}
+      </div>
       {/* Search & Filter Toolbar */}
       <div className="rounded-xl border border-slate-800/90 bg-[#0c1018] p-3 space-y-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -453,6 +425,10 @@ export function TracesView({
             >
               Errors Only
             </button>
+            <button className="text-xs text-cyan-300 cursor-pointer hover:underline" onClick={onCosts}
+              title="View costs for this date range across all providers and statuses">
+              Period costs →
+            </button>
             {hasActiveFilters && (
               <button
                 type="button"
@@ -568,8 +544,8 @@ export function TracesView({
         </div>
       ) : (
         <div className="rounded-xl border border-slate-800/90 bg-[#0c1018] overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs border-collapse">
+          <div className="trace-scroll overflow-x-auto">
+            <table className="trace-table w-full text-xs border-collapse">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-950/70 text-[11px] text-slate-400 uppercase tracking-wider">
                   <th className="py-2.5 pl-3 pr-1 w-8 text-left" aria-label="Select to compare" />
@@ -610,6 +586,8 @@ export function TracesView({
                   return (
                     <tr
                       key={t.id}
+                      title={t.id}
+                      data-status={t.status}
                       ref={(el) => {
                         rowRefs.current[idx] = el;
                       }}
@@ -656,7 +634,9 @@ export function TracesView({
                       <td className="py-2.5 px-3 whitespace-nowrap">
                         <div className="font-medium text-slate-200">{t.agentName}</div>
                         <div className="text-[10px] font-mono text-slate-500">
-                          {formatRelativeTime(t.startedAt)} · {t.id}
+                          <time dateTime={t.startedAt} title={new Date(t.startedAt).toLocaleString()}>
+                            {new Date(t.startedAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
+                          </time> · {formatRelativeTime(t.startedAt)}
                         </div>
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
@@ -709,6 +689,7 @@ export function TracesView({
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono text-slate-300 whitespace-nowrap">
                         <div>{formatDuration(t.durationMs)}</div>
+                        <div title="Latency relative to 5 seconds" className="trace-meter"><i style={{ width: Math.min(100, t.durationMs / 50) + '%' }} /></div>
                         {t.ttftMs !== null && (
                           <div className="text-[10px] text-cyan-400">TTFT {t.ttftMs}ms</div>
                         )}
